@@ -93,6 +93,27 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertIn(result[0]["evidence"], source)
         self.assertNotIn("## 合成小節", list(candidates.values()))
 
+    def test_invalid_model_json_uses_exact_evidence_retry(self):
+        from contextlib import nullcontext
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:self.note}))
+        calls=[]
+        def fake(chunk, mode=0):
+            calls.append(mode)
+            if mode==0:
+                raise json.JSONDecodeError("sample output clipped", "{", 1)
+            self.assertEqual(chunk,self.body)
+            candidates=self.gen["source_excerpt_candidates"](chunk)
+            return self.gen["validate_selected_items"](
+                [dict(summary="原始文字保持不變。", evidence_id=1)],candidates)
+        main=self.gen["main"]
+        with patch.dict(main.__globals__, {"model":lambda:nullcontext(),"infer":fake}), \
+             patch("sys.argv", ["generate.py","--max-notes","1"]):
+            main()
+        f=self.state/"ready"/(self.slug+".json")
+        self.assertEqual(calls,[0,1],"SUMMARY_MALFORMED_JSON_SKIPPED_VERIFIED_RETRY")
+        self.assertEqual(json.loads(f.read_text())["items"][0]["evidence"],self.body)
+        self.assertEqual((self.src/self.note["path"]).read_bytes(),self.raw)
+
     def test_reader_allows_only_fixed_summary_path(self):
         rules=runpy.run_path(str(CODE/"reader_scope.py"))
         expected=rules["NEW"]
