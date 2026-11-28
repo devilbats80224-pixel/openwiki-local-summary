@@ -11,6 +11,7 @@ from runpy import run_path
 import socket
 import subprocess
 import time
+from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, ProxyHandler, Request
 
 CODE = Path(__file__).resolve().parent
@@ -152,6 +153,41 @@ def infer(chunk, mode=0):
     return ok
 
 
+SAFE_FAILURES=frozenset({
+    "OPENWIKI_SUMMARY_SOURCE_ID","OPENWIKI_SUMMARY_SOURCE_PATH",
+    "OPENWIKI_SUMMARY_SOURCE_CHANGED","OPENWIKI_SUMMARY_CREDENTIAL_PATTERN",
+    "OPENWIKI_SUMMARY_MODEL_RESPONSE","OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT",
+    "OPENWIKI_SUMMARY_EMPTY","OPENWIKI_SUMMARY_STALE",
+})
+
+
+def safe_failure_code(exc):
+    """Do not echo model responses, source text, paths, or stack arguments."""
+    if isinstance(exc,HTTPError):
+        return "OPENWIKI_SUMMARY_LOCAL_MODEL_HTTP_"+str(exc.code) if type(exc.code) is int and 400<=exc.code<=599 else "OPENWIKI_SUMMARY_LOCAL_MODEL_HTTP"
+    if isinstance(exc,URLError):
+        return "OPENWIKI_SUMMARY_LOCAL_MODEL_UNREACHABLE"
+    if isinstance(exc,json.JSONDecodeError):
+        return "OPENWIKI_SUMMARY_INVALID_MODEL_JSON"
+    if isinstance(exc,ValueError) and len(exc.args)==1 and type(exc.args[0]) is str and exc.args[0] in SAFE_FAILURES:
+        return exc.args[0]
+    return "OPENWIKI_SUMMARY_"+{
+        ValueError:"UNCLASSIFIED_VALUE_ERROR", OSError:"LOCAL_READ_OR_WRITE_ERROR",
+        KeyError:"MISSING_FIELD", TypeError:"INVALID_FIELD",
+    }.get(type(exc),"UNCLASSIFIED_FAILURE")
+
+
+def retry_order(candidates, retry):
+    def sort(item):
+        slug,src,raw,_=item
+        old=retry.get(slug)
+        if (not isinstance(old,dict) or old.get("source_sha")!=src["sha256"] or
+                type(old.get("held_at")) is not int or old["held_at"]<=0):
+            return (False,0,len(raw),slug)
+        return (True,old["held_at"],len(raw),slug)
+    return sorted(candidates,key=sort)
+
+
 def main():
     os.umask(0o077)
     ap=argparse.ArgumentParser(description=__doc__)
@@ -168,7 +204,17 @@ def main():
                 dest=model_cache/(slug+".json")
                 if not valid_cache(dest,item):
                     candidates.append((slug,item,safe_source(slug,item),dest))
-        candidates.sort(key=lambda x:(len(x[2]),x[0]))
+        retry_path=HERE/"summary-retry.json"
+        try:
+            retry=json.loads(retry_path.read_bytes())
+        except (FileNotFoundError,ValueError):
+            retry={}
+        if not isinstance(retry,dict):
+            retry={}
+        pending={slug:item["sha256"] for slug,item,_,_ in candidates}
+        retry={slug:rec for slug,rec in retry.items()
+               if isinstance(rec,dict) and rec.get("source_sha")==pending.get(slug) and slug in pending}
+        candidates=retry_order(candidates,retry)
         trace={"sources":len(entries),"pending_before":len(candidates),"updated":0,"calls":0,"failed":0}
         if candidates:
             with model():
@@ -191,9 +237,14 @@ def main():
                         write_json(dest,{"version":VERSION,"slug":slug,"title":item["title"],
                                   "source_sha":item["sha256"],"model":MODEL,"items":unique})
                         trace["updated"]+=1
+                        retry.pop(slug,None)
                     except (OSError,ValueError,KeyError,TypeError) as exc:
                         trace["failed"]+=1
-                        print("OPENWIKI_SUMMARY_NOTE_HELD",slug,type(exc).__name__,flush=True)
+                        code=safe_failure_code(exc)
+                        retry[slug]={"source_sha":item["sha256"],"held_at":time.time_ns(),"reason":code}
+                        print("OPENWIKI_SUMMARY_NOTE_HELD",slug,code,flush=True)
+        if retry or retry_path.exists():
+            write_json(retry_path,retry)
         trace["pending_after"]=trace["pending_before"]-trace["updated"]
         write_json(HERE/"generation-status.json",trace)
         print(json.dumps(trace),flush=True)

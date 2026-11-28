@@ -62,6 +62,22 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertGreater(len(chunks),1)
         self.assertLessEqual(max(map(len,chunks)),2600)
 
+    def test_retry_rotates_behind_new_or_updated_sources(self):
+        """Red before fix: two failed small notes must not starve the rest."""
+        a,b,c="1"*16,"2"*16,"3"*16
+        A,B,C=(dict(sha256=ch*64) for ch in "abc")
+        items=[(a,A,b"1",None),(b,B,b"22",None),(c,C,b"333",None)]
+        retry={a:dict(source_sha=A["sha256"],held_at=50),b:dict(source_sha="d"*64,held_at=60)}
+        ordered=self.gen["retry_order"](items,retry)
+        self.assertEqual([x[0] for x in ordered],[b,c,a],
+                         "SUMMARY_RETRY_STARVES_UNATTEMPTED_NOTES")
+
+    def test_failure_has_safe_first_code_only(self):
+        error=ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
+        failure=self.gen["safe_failure_code"]
+        self.assertEqual(failure(error),"OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
+        self.assertNotIn("secret content",failure(ValueError("secret content")))
+
     def test_reader_allows_only_fixed_summary_path(self):
         rules=runpy.run_path(str(CODE/"reader_scope.py"))
         expected=rules["NEW"]
