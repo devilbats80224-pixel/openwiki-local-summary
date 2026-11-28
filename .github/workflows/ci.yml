@@ -34,6 +34,7 @@ jobs:
             { echo '### Native OpenWiki setup failed'; echo 'Expected OpenWiki 0.9.0 (synthetic only).'; tail -20 "$p/install.log"; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+          echo "19b97e154b1bcf9ddd775094c0cf6b4e131e1e87789c2af51442e1544cbc5bc9  $p/node_modules/openwiki/dist/generation/page-jobs.js" | sha256sum -c -
           if ! node tests/native_claim_plan.mjs "$p/node_modules/openwiki" 2>&1 | tee "$p/planner.log"; then
             { echo '### Native OpenWiki planner failed'; echo 'Expected raw and summary jobs scoped independently, with sibling Claims deferred, not cleared.'; tail -30 "$p/planner.log"; } >> "$GITHUB_STEP_SUMMARY"
             exit 1

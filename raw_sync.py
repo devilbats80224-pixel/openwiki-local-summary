@@ -56,6 +56,18 @@ def main():
     if '/AGENTS.md' not in rules:
         exclude.write_text(rules+'\n/AGENTS.md\n/.github/\n')
     assert not git('remote').strip()
+    # A one-time actual producer policy source revision lets native begin
+    # invalidate a persisted pre-split queue through its supported source
+    # fingerprint. Never edit OpenWiki's run/Claims/metadata directly.
+    marker=fixture/'openwiki-adapter-policy.json'
+    version=b'{"policy":"scoped-claims-v1","schema":1}\n'
+    if marker.exists():
+        if marker.is_symlink() or marker.read_bytes()!=version:raise ValueError('OPENWIKI_ADAPTER_POLICY_CONFLICT')
+    else:
+        with marker.open('xb') as out:out.write(version)
+    git('add','--',marker.name)
+    if git('diff','--cached','--name-only','--',marker.name).strip():
+        git('commit','-qm','Record scoped OpenWiki adapter policy','--',marker.name)
     meta={}
     for f in sorted(source.rglob('*.md')):
         assert not f.is_symlink() and f.resolve().is_relative_to(source)
