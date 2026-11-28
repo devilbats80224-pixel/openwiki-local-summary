@@ -12,6 +12,7 @@ import sys
 
 CODE = Path(__file__).resolve().parent
 SETTING = run_path(str(CODE / "settings.py"))["current"](CODE)
+claim_plan = run_path(str(CODE / "claim_plan.py"))["claim_plan_args"]
 SOURCE = SETTING["source"]
 LIVE = SETTING["serving"]
 REPO = LIVE / "obsidian-mirror-wiki"
@@ -121,7 +122,7 @@ def publish():
         plan=[{"path":f"/openwiki/summary-{slug}.md","title":x["title"]+"｜摘要",
                "purpose":"源自現行 Obsidian 正式筆記的本機摘要，不取代原文",
                "seedPaths":[entries[slug]["source"],f"summary_inputs/{slug}.json"]} for slug,x in changed.items()]
-        if c(p,"submit_plan",runId=rid,deletePages=delete,pages=plan)["status"]!="accepted":
+        if c(p,"submit_plan",**claim_plan(rid,"update","summary",plan,delete))["status"]!="accepted":
             raise ValueError("OPENWIKI_SUMMARY_PLAN")
         written=0
         while True:
