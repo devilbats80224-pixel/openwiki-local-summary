@@ -39,3 +39,8 @@ jobs:
             { echo '### Native OpenWiki planner failed'; echo 'Expected raw and summary jobs scoped independently, with sibling Claims deferred, not cleared.'; tail -30 "$p/planner.log"; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+          if ! python -B tests/native_legacy_recovery.py "$p/node_modules/openwiki" 2>&1 | tee "$p/recovery.log"; then
+            { echo '### Native OpenWiki lifecycle recovery failed'; echo 'Expected legacy collision, scoped recovery, unchanged original, correct summary and idempotent repeat.'; tail -36 "$p/recovery.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
