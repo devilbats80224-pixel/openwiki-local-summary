@@ -1,0 +1,159 @@
+from pathlib import Path
+import json, os, subprocess, sys, select
+from runpy import run_path
+CODE=Path(__file__).resolve().parent
+settings=run_path(str(CODE/"settings.py"))["current"](CODE)
+claim_plan=run_path(str(CODE/"claim_plan.py"))["claim_plan_args"]
+root=settings["serving"]
+import hashlib
+import fcntl
+import re
+from urllib.parse import quote
+fixture=root/'obsidian-mirror-wiki'
+cli=root/'cli/node_modules/openwiki/dist/cli/cli.js'
+env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':str(root/'fake-home'),'OPENWIKI_CONFIG_DIR':str(root/'config'),'OPENWIKI_TELEMETRY_DISABLED':'1','DO_NOT_TRACK':'1','LANGSMITH_TRACING':'false'}
+fixture.mkdir(exist_ok=True)
+p=subprocess.Popen([str(settings["node"]),str(cli),'mcp','--host','codex'],cwd=fixture,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True,bufsize=1)
+seq=0
+def send(method,params,reply=True):
+    global seq
+    seq+=1
+    q={'jsonrpc':'2.0','method':method,'params':params}
+    if reply:q['id']=seq
+    p.stdin.write(json.dumps(q)+'\n');p.stdin.flush()
+    if not reply:return
+    if not select.select([p.stdout],[],[],20)[0]:raise TimeoutError(method)
+    raw=p.stdout.readline()
+    if not raw:raise RuntimeError('MCP closed: '+method)
+    a=json.loads(raw)
+    if 'error' in a: raise RuntimeError(a)
+    return a['result']
+def call(n,**v):
+    result=send('tools/call',{'name':'openwiki_'+n,'arguments':v})
+    if result.get('isError'):raise ValueError(result)
+    d=result.get('structuredContent')
+    return d if d is not None else json.loads(result['content'][0]['text'])
+
+def git(*args, **kw):
+    return subprocess.check_output(['git','-C',str(fixture),'-c','user.name=OpenWiki local','-c','user.email=local@example.invalid','-c','core.hooksPath=/dev/null',*args],text=True,**kw)
+def connect():
+    send('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'obsidian-readback','version':'1'}})
+    send('notifications/initialized',{},False)
+def main():
+    connect()
+    if len(sys.argv)>1 and sys.argv[1]=='query':
+        for q in sys.argv[2:]:
+            print(json.dumps({'q':q,'result':call('search',root=str(fixture),query=q,limit=3)},ensure_ascii=False))
+        return
+    source=settings["source"]
+    assert source.is_dir() and source.resolve()==source
+    assert root.is_dir() and root.resolve()==root and source.stat().st_dev==root.stat().st_dev
+    (fixture/'sources').mkdir(exist_ok=True)
+    init=not (fixture/'.git').exists()
+    if init:git('init','-q')
+    exclude=fixture/'.git/info/exclude'
+    rules=exclude.read_text() if exclude.exists() else ''
+    if '/AGENTS.md' not in rules:
+        exclude.write_text(rules+'\n/AGENTS.md\n/.github/\n')
+    assert not git('remote').strip()
+    meta={}
+    for f in sorted(source.rglob('*.md')):
+        assert not f.is_symlink() and f.resolve().is_relative_to(source)
+        rel=f.relative_to(source).as_posix()
+        slug=hashlib.sha256(rel.encode()).hexdigest()[:16]
+        raw=f.read_bytes()
+        body=raw.decode('utf-8')
+        if re.search(r'-----BEGIN [^-\n]*PRIVATE KEY-----|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}',body):
+            raise ValueError('Credential pattern found; stop before mirroring')
+        sp=f'sources/{slug}.md'
+        meta[slug]={'title':f.stem,'source':sp,'path':rel,'sha256':hashlib.sha256(raw).hexdigest()}
+        copy=fixture/sp
+        if not copy.exists() or copy.read_bytes()!=raw:copy.write_bytes(raw)
+    assert meta
+    m=fixture/'sources/index.json'
+    data=json.dumps(meta,ensure_ascii=False,indent=2)+'\n'
+    if not m.exists() or m.read_text()!=data:m.write_text(data)
+    # Remove stale mirror snapshots, never anything outside this private subtree.
+    for old in (fixture/'sources').glob('*.md'):
+        if old.stem not in meta:old.unlink()
+    git('add','-A','--','sources')
+    diff=git('diff','--cached','--name-only','--','sources').splitlines()
+    if diff:git('commit','-qm','Snapshot formal Obsidian notes')
+    render_rev='normalized-markdown-v2'
+    success=root/(fixture.name+'.receipt')
+    head=git('rev-parse','HEAD').strip()
+    stamp=render_rev+' '+head+'\n'
+    artifact_ok=(fixture/'openwiki/quickstart.md').exists() and all((fixture/f'openwiki/{slug}.md').exists() for slug in meta)
+    if success.exists() and success.read_text()==stamp and artifact_ok:
+        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
+    rebuild=not success.exists() or not success.read_text().startswith(render_rev+' ') or not artifact_ok
+    mode='init' if rebuild else 'update'
+    start=call('begin',root=str(fixture),mode=mode,language='zh-TW',force=rebuild)
+    if start['status']=='noop':
+        success.write_text(stamp)
+        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
+    rid=start['runId']
+    pages={'/openwiki/quickstart.md':('正式筆記目錄','sources/index.json')}
+    changed=set(diff)|set(start.get('changedPaths',[]))
+    for slug,x in meta.items():
+        page=f'/openwiki/{slug}.md'
+        if mode=='init' or x['source'] in changed or page in start.get('claimIssuePages',[]):
+            pages[page]=(x['title'],x['source'])
+    deletes=[f'/openwiki/{p.stem}' + '.md' for p in (fixture/'openwiki').glob('*.md')
+             if re.fullmatch('[a-f0-9]{16}',p.stem) and p.stem not in meta]
+    plan=[{'path':page,'title':t,'purpose':'唯讀鏡像與可驗證來源','seedPaths':[ref]} for page,(t,ref) in pages.items()]
+    ok=call('submit_plan',**claim_plan(rid,mode,'raw',plan,deletes))
+    assert ok['status']=='accepted',ok
+    done=[]
+    while True:
+        n=call('next_page',runId=rid)
+        if n['status']=='complete':break
+        job=n['job']
+        page=job['path']
+        if page not in pages:raise ValueError("OPENWIKI_RAW_SCOPE")
+        t,ref=pages[page]
+        if ref.endswith('.json'):
+            body='\n'.join(f"- [{x['title']}]({slug}.md)" for slug,x in meta.items())
+        else:
+            slug=Path(ref).stem
+            x=meta[slug]
+            raw=(fixture/ref).read_text()
+            raw=re.sub(r'\A\s*---\s*\n.*?\n---\s*\n','',raw,count=1,flags=re.S)
+            lookup={v['title']:k for k,v in meta.items()}
+            lookup.update({v['path'].removesuffix('.md'):k for k,v in meta.items()})
+            def wiki_link(m):
+                value=m.group(1)
+                term,sep,alias=value.partition('|')
+                stem,_,heading=term.partition('#')
+                slug=lookup.get(stem) or lookup.get(Path(stem).stem)
+                label=alias if sep else term
+                if slug and not any(c in label for c in '[]\n'):
+                    dest=slug+'.md'
+                    if heading: dest+='#'+quote(heading)
+                    return f'[{label}]({dest})'
+                return label
+            raw=re.sub(r'\[\[([^\]\n]+)\]\]',wiki_link,raw)
+            body=f"Obsidian 正本：{x['path']}\n\n"+raw
+        dest=fixture/page.lstrip('/')
+        dest.parent.mkdir(exist_ok=True)
+        # Markdown search index stores the original content without LLM summarization.
+        dest.write_text(f'# {t}\n\n{body}\n',encoding='utf-8')
+        report=call('inspect_page_claims',runId=rid,jobId=job['id']) if job.get('existingClaimCount',0) else {}
+        oldids=[x.get('id') or x.get('claimId') for x in (report.get('claims') or job.get('claimsRequiringAttention',[]))]
+        claim={'statement':f'{t}的來源為 {ref}。','evidence':[{'resource':'repo://'+ref}]}
+        if oldids and oldids[0]:claim['id']=oldids[0]
+        result=call('submit_page',runId=rid,jobId=job['id'],claims=[claim])
+        assert result['status']=='complete',result
+        done.append(page)
+    assert call('finish',runId=rid)['status']=='complete'
+    for slug,x in meta.items():
+        assert hashlib.sha256((fixture/x['source']).read_bytes()).hexdigest()==x['sha256']
+        assert (fixture/f'openwiki/{slug}.md').is_file()
+    success.write_text(stamp)
+    print('OPENWIKI_OBSIDIAN_SYNC_PASS',len(meta),'notes',len(done),'pages_written')
+try:
+    with (root/(fixture.name+'.lock')).open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        main()
+finally:
+    p.terminate();p.wait(timeout=5)

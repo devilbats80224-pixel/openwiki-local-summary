@@ -23,3 +23,18 @@ jobs:
             { echo '### Local summary validation failed'; echo 'Expected: exact evidence, no stale summaries, no original edits.'; echo 'Actual and first failing assertion:'; tail -35 summary-ci.log; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      - name: Verify both scoped plans against OpenWiki 0.9.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/openwiki-native-fixture"
+          mkdir -p "$p"
+          if ! npm install --prefix "$p" --ignore-scripts --no-audit --no-fund --omit=optional openwiki@0.9.0 >"$p/install.log" 2>&1; then
+            { echo '### Native OpenWiki setup failed'; echo 'Expected OpenWiki 0.9.0 (synthetic only).'; tail -20 "$p/install.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! node tests/native_claim_plan.mjs "$p/node_modules/openwiki" 2>&1 | tee "$p/planner.log"; then
+            { echo '### Native OpenWiki planner failed'; echo 'Expected raw and summary jobs scoped independently, with sibling Claims deferred, not cleared.'; tail -30 "$p/planner.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
