@@ -1,0 +1,13 @@
+settings.local.json
+*.local.json
+*.log
+__pycache__/
+.ready/
+ready/
+models/
+model-home/
+state/
+summary_inputs/
+sources/
+openwiki/
+*.receipt
