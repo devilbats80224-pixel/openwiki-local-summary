@@ -78,6 +78,21 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertEqual(failure(error),"OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
         self.assertNotIn("secret content",failure(ValueError("secret content")))
 
+    def test_model_can_select_exact_evidence_without_reciting_it(self):
+        """A formatted/paraphrased quote was held in consecutive real batches."""
+        source = "## 合成小節\n- 第一筆測試在下午完成，未變更原始文件。\n- 第二筆仍需查回驗證。"
+        candidates = self.gen["source_excerpt_candidates"](source)
+        first = next(k for k, v in candidates.items() if "下午完成" in v)
+        result = self.gen["validate_selected_items"]([
+            dict(summary="測試已完成。", evidence_id=first),
+            dict(summary="不存在的憑據。", evidence_id=99999),
+            dict(summary="布林值不是證據索引。", evidence_id=True),
+            dict(summary="多餘欄位不可帶入。", evidence_id=first, evidence="模型自寫證據"),
+        ], candidates)
+        self.assertEqual(result, [dict(summary="測試已完成。", evidence=candidates[first])])
+        self.assertIn(result[0]["evidence"], source)
+        self.assertNotIn("## 合成小節", list(candidates.values()))
+
     def test_reader_allows_only_fixed_summary_path(self):
         rules=runpy.run_path(str(CODE/"reader_scope.py"))
         expected=rules["NEW"]
