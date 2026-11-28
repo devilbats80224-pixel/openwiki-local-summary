@@ -1,0 +1,162 @@
+"""Publish ready source-checked model summaries beside the original OpenWiki notes."""
+from hashlib import sha256
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+from runpy import run_path
+import select
+import subprocess
+import sys
+
+CODE = Path(__file__).resolve().parent
+SETTING = run_path(str(CODE / "settings.py"))["current"](CODE)
+SOURCE = SETTING["source"]
+LIVE = SETTING["serving"]
+REPO = LIVE / "obsidian-mirror-wiki"
+HERE = SETTING["state"]
+CLI=LIVE/"cli/node_modules/openwiki/dist/cli/cli.js"
+ENV={"PATH":"/usr/local/bin:/usr/bin:/bin","HOME":str(LIVE/"fake-home"),
+     "OPENWIKI_CONFIG_DIR":str(LIVE/"config"),"OPENWIKI_TELEMETRY_DISABLED":"1",
+     "DO_NOT_TRACK":"1","LANGSMITH_TRACING":"false"}
+SLUG=re.compile(r"[0-9a-f]{16}")
+PAGE=re.compile(r"summary-([0-9a-f]{16})\.md")
+SERIAL=0
+
+
+def h(raw):return sha256(raw).hexdigest()
+def dump(x):return json.dumps(x,ensure_ascii=False,sort_keys=True)
+
+
+def git(*args):
+    return subprocess.check_output(["git","-c","core.hooksPath=/dev/null","-C",str(REPO),
+        "-c","user.name=OpenWiki local","-c","user.email=local@example.invalid",*args],text=True)
+
+
+def send(p,method,params,reply=True):
+    global SERIAL
+    SERIAL+=1
+    msg={"jsonrpc":"2.0","method":method,"params":params}
+    if reply:msg["id"]=SERIAL
+    p.stdin.write(dump(msg)+"\n"); p.stdin.flush()
+    if not reply:return None
+    if not select.select([p.stdout],[],[],45)[0]:raise TimeoutError(method)
+    r=json.loads(p.stdout.readline())
+    if r.get("id")!=SERIAL or "error" in r:raise ValueError("OPENWIKI_SUMMARY_RPC")
+    return r["result"]
+
+
+def c(p,name,**args):
+    result=send(p,"tools/call",{"name":"openwiki_"+name,"arguments":args})
+    if result.get("isError"):raise ValueError("OPENWIKI_SUMMARY_MCP_"+name)
+    return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+
+
+def canonical_ready(entries):
+    out={}
+    for slug,item in entries.items():
+        if not SLUG.fullmatch(slug) or item["source"]!=f"sources/{slug}.md":raise ValueError
+        p=HERE/"ready"/(slug+".json")
+        if not p.is_file():continue
+        x=json.loads(p.read_bytes())
+        if x.get("source_sha")!=item.get("sha256"):continue
+        src=SOURCE/item["path"]
+        if not src.resolve().is_relative_to(SOURCE) or src.is_symlink():raise ValueError
+        source=src.read_bytes()
+        if h(source)!=item["sha256"] or source!=(REPO/item["source"]).read_bytes():continue
+        if x["title"]!=item["title"] or x["slug"]!=slug or x["model"]!="qwen3:1.7b":raise ValueError
+        if not x["items"] or any(y["evidence"] not in source.decode() for y in x["items"]):raise ValueError
+        out[slug]=x
+    return out
+
+
+def render(slug,x):
+    heading=f"# {x['title']}｜摘要"
+    facts="\n".join("- "+re.sub(r"[\r\n<>]"," ",y["summary"]) for y in x["items"])
+    return (f"{heading}\n\n本機模型摘要，原文為準；[閱讀 Obsidian 原文鏡像]({slug}.md)。\n\n"
+            f"## 重點\n{facts}\n\n## 來源\n- Obsidian 原文 SHA-256：`{x['source_sha']}`。\n"
+            f"- 本機模型：{x['model']}。\n").encode()
+
+
+def publish():
+    if git("remote").strip():raise ValueError("OPENWIKI_SUMMARY_REMOTE_NOT_ALLOWED")
+    source_index=REPO/"sources/index.json"
+    entries=json.loads(source_index.read_bytes())
+    ready=canonical_ready(entries)
+    pages=REPO/"openwiki"
+    snapshots=REPO/"summary_inputs"
+    snapshots.mkdir(mode=0o700,exist_ok=True)
+    # A source-only marker commit advances OpenWiki's update plan even when
+    # the primary mirror rendered a source change on an earlier wake.
+    for slug,x in ready.items():
+        f=snapshots/(slug+".json")
+        raw=(dump({"sourceSha":x["source_sha"],"model":x["model"],"pageSha":h(render(slug,x))})+"\n").encode()
+        if not f.exists() or f.read_bytes()!=raw:f.write_bytes(raw)
+    for f in snapshots.glob("*.json"):
+        if SLUG.fullmatch(f.stem) and f.stem not in ready:f.unlink()
+    receipt=REPO/".git/openwiki-summary-receipt.json"
+    rec=json.loads(receipt.read_bytes()) if receipt.exists() else {}
+    def is_current(slug,x):
+        page=pages/f"summary-{slug}.md"
+        return page.is_file() and rec.get(slug)=={"render_sha":h(render(slug,x)),"page_sha":h(page.read_bytes())}
+    changed={slug:x for slug,x in ready.items() if not is_current(slug,x)}
+    delete=[f"/openwiki/{f.name}" for f in pages.glob("summary-*.md")
+            if (m:=PAGE.fullmatch(f.name)) and m[1] not in ready]
+    git("add","-A","--","summary_inputs")
+    diff=git("diff","--cached","--name-only","--","summary_inputs")
+    if diff:git("commit","-qm","Track private source-matched OpenWiki summaries","--","summary_inputs")
+    if not changed and not delete:
+        return {"written":0,"removed":0,"published":len(ready),"sources":len(entries)}
+    p=subprocess.Popen([str(SETTING["node"]),str(CLI),"mcp","--host","codex"],
+                       cwd=REPO,env=ENV,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    try:
+        send(p,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},
+                "clientInfo":{"name":"private-summary-publisher","version":"1"}})
+        send(p,"notifications/initialized",{},False)
+        start=c(p,"begin",root=str(REPO),mode="update",language="zh-TW",force=False)
+        if start["status"]=="noop":
+            raise ValueError("OPENWIKI_SUMMARY_UPDATE_PLAN_NOT_ADVANCED")
+        rid=start["runId"]
+        plan=[{"path":f"/openwiki/summary-{slug}.md","title":x["title"]+"｜摘要",
+               "purpose":"源自現行 Obsidian 正式筆記的本機摘要，不取代原文",
+               "seedPaths":[entries[slug]["source"],f"summary_inputs/{slug}.json"]} for slug,x in changed.items()]
+        if c(p,"submit_plan",runId=rid,deletePages=delete,pages=plan)["status"]!="accepted":
+            raise ValueError("OPENWIKI_SUMMARY_PLAN")
+        written=0
+        while True:
+            next_job=c(p,"next_page",runId=rid)
+            if next_job["status"]=="complete":break
+            job=next_job["job"]
+            name=Path(job["path"]).name; m=PAGE.fullmatch(name)
+            if m is None or m[1] not in changed:raise ValueError("OPENWIKI_SUMMARY_SCOPE")
+            slug=m[1]; x=changed[slug]; page=pages/name; tmp=page.with_suffix(".pending")
+            tmp.write_bytes(render(slug,x)); os.replace(tmp,page)
+            claim={"statement":x["title"]+"的模型摘要，來源與原文雜湊已核對。",
+                   "evidence":[{"resource":"repo://"+entries[slug]["source"]}]}
+            if job.get("existingClaimCount",0):
+                old=c(p,"inspect_page_claims",runId=rid,jobId=job["id"])
+                claims=old.get("claims") or job.get("claimsRequiringAttention",[])
+                if len(claims)==1:claim["id"]=claims[0].get("id") or claims[0]["claimId"]
+            if c(p,"submit_page",runId=rid,jobId=job["id"],claims=[claim])["status"]!="complete":
+                raise ValueError("OPENWIKI_SUMMARY_PAGE_REJECTED")
+            written+=1
+        if c(p,"finish",runId=rid)["status"]!="complete":raise ValueError("OPENWIKI_SUMMARY_NOT_PUBLISHED")
+        assert written==len(changed) and all(not (REPO/x.lstrip("/")).exists() for x in delete)
+        now={slug:{"render_sha":h(render(slug,x)),
+                   "page_sha":h((pages/f"summary-{slug}.md").read_bytes())} for slug,x in ready.items()}
+        tmp=receipt.with_suffix(".pending")
+        tmp.write_text(dump(now)+"\n")
+        os.replace(tmp,receipt)
+        return {"written":written,"removed":len(delete),"published":len(ready),"sources":len(entries)}
+    finally:
+        p.terminate()
+        p.wait(timeout=12)
+
+
+if __name__=="__main__":
+    os.umask(0o077)
+    with (LIVE/(REPO.name+".lock")).open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        res=publish()
+        print(dump(res),flush=True)

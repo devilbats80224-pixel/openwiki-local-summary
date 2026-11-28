@@ -1,2 +1,7 @@
-# openwiki-local-summary
-Local incremental OpenWiki summaries with source verification
+# OpenWiki Local Summary
+
+Incremental Traditional Chinese summaries of an existing private OpenWiki mirror. Read-only source, local-only Ollama generation, verbatim evidence presence check, native OpenWiki pages, and source hash plus final-page hash deduplication. No remote model or synced raw notes.
+
+Keep deployment settings, model weights, original notes, source snapshots and generated pages outside this Git repository. Loosely coupled stages: mirror sync, `generate.py` (incremental drafts), then `publish.py` (native OpenWiki model-summary pages). Use an existing locally initialized private OpenWiki 0.9.0 mirror with the standard directory names. Never run on a mirror with a Git remote. The source remains authoritative.
+
+Set `OPENWIKI_SUMMARY_SETTINGS` to a private JSON file with these absolute path fields: `source`, `serving`, `state`, `model_dir`, `ollama`, `node`. Keep `state` writable only by the owner. The reader may allow only `openwiki/summary-[0-9a-f]{16}.md` in addition to its existing allowed pages. The deployment runner should pin hashes of the code, keep model traffic on loopback, run once per interval, and not overwrite source files.
