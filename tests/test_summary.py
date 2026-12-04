@@ -72,6 +72,28 @@ class TestLocalPipeline(unittest.TestCase):
         separate = "### 下一項\n另一段完整的待辦資訊。\n"
         self.assertEqual(list(self.gen["batches"](source+separate)), [source,separate])
 
+    def test_missing_explicit_action_reference_needs_selective_refresh(self):
+        raw = "一般數字 66666666。 GitHub Actions 9876543210，全部通過。"
+        note = dict(self.note, sha256=hashlib.sha256(raw.encode()).hexdigest())
+        f = self.state/"ready"/(self.slug+".json")
+        body = dict(version=1, source_sha=note["sha256"], model="qwen3:1.7b",
+                    items=[dict(summary="測試已通過。", evidence="全部通過。")])
+        f.write_text(json.dumps(body))
+        self.assertFalse(self.gen["valid_cache"](f,note,raw))
+        anchors=self.gen["append_action_references"](body["items"],raw)
+        self.assertEqual(anchors[-1],dict(summary="GitHub Actions 執行編號：9876543210",
+                                         evidence="Actions 9876543210"))
+        self.assertEqual(len(anchors),2)
+        self.assertEqual(self.gen["append_action_references"](anchors,raw),anchors)
+        f.write_text(json.dumps(dict(body,items=anchors)))
+        self.assertTrue(self.gen["valid_cache"](f,note,raw))
+
+    def test_public_action_links_are_cited_without_copying_links_or_numbers_outside_context(self):
+        raw = "只有時間 9876543210。 [原記錄](https://github.com/example/repo/actions/runs/1122334455)"
+        result = self.gen["append_action_references"]([],raw)
+        self.assertEqual([i["summary"] for i in result], ["GitHub Actions 執行編號：1122334455"])
+        self.assertTrue(all(i["evidence"] in raw for i in result))
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))
