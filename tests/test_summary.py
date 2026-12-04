@@ -61,6 +61,17 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertEqual(self.gen["unique_claim_evidence"]([older, newer, dict(older)]),
                          [older, newer], "SAME_WORDS_DISTINCT_SOURCE_MUST_SURVIVE")
 
+    def test_distinct_markdown_sections_are_independent_model_inputs(self):
+        old = "## 早期事項\n舊工作仍待確認。\n"
+        new = "### 今日更新\n獨立測試已取得新的執行結果。\n"
+        self.assertEqual(list(self.gen["batches"](old+new)), [old,new],
+                         "A_NEW_SECTION_MUST_NOT_COMPETE_WITH_OLDER_EVIDENCE")
+
+    def test_fenced_heading_and_empty_parent_do_not_create_empty_tasks(self):
+        source = "## 記錄細節\n### 實測結果\n已完成以下核對。\n```text\n# 模擬檔案標頭\n```\n"
+        separate = "### 下一項\n另一段完整的待辦資訊。\n"
+        self.assertEqual(list(self.gen["batches"](source+separate)), [source,separate])
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))

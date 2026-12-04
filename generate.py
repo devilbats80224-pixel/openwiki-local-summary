@@ -65,20 +65,46 @@ def valid_cache(path, item):
         return False
 
 
-def batches(text):
-    # Preserve original text byte locations; no elision of a long note.
-    pos = 0
-    while pos < len(text):
-        stop = min(len(text), pos+2600)
-        if stop < len(text):
-            nl = text.rfind("\n",pos+1400,stop)
-            if nl >= 0:
-                stop=nl+1
-        value=text[pos:stop]
-        if value.strip():
-            yield value
-        pos=stop
+def markdown_sections(text):
+    """Keep nonempty sections independent, preserving exact source bytes."""
+    offset = start = 0
+    substantive = False
+    fence = None
+    for line in text.splitlines(keepends=True):
+        token = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\r\n"))
+        if fence is not None:
+            if token and token[1][0] == fence[0] and len(token[1]) >= len(fence) and not token[2].strip():
+                fence = None
+        elif token:
+            fence = token[1]
+            substantive = True
+        elif re.match(r" {0,3}#{1,6}[ \t]+\S", line):
+            if substantive:
+                yield text[start:offset]
+                start = offset
+                substantive = False
+        elif line.strip():
+            substantive = True
+        offset += len(line)
+    if start < offset:
+        yield text[start:offset]
 
+
+def batches(text):
+    # Do not let a new small section compete with old text in one local call.
+    # The existing bounded split and exact evidence checks still apply.
+    for section in markdown_sections(text):
+        pos = 0
+        while pos < len(section):
+            stop = min(len(section), pos+2600)
+            if stop < len(section):
+                nl = section.rfind("\n", pos+1400, stop)
+                if nl >= 0:
+                    stop = nl+1
+            value = section[pos:stop]
+            if value.strip():
+                yield value
+            pos = stop
 
 @contextmanager
 def model():
