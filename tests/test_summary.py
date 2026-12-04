@@ -55,6 +55,12 @@ class TestLocalPipeline(unittest.TestCase):
             self.pub["canonical_ready"]({self.slug:self.note})
         self.assertEqual(self.pub["canonical_ready"]({self.slug:{**self.note,"sha256":"f"*64}}),{})
 
+    def test_identical_summary_cannot_drop_distinct_evidence(self):
+        older = {"summary": "停止重送。", "evidence": "上週第一個案明確停止重送。"}
+        newer = {"summary": "停止重送。", "evidence": "今天另一個案也明確停止重送。"}
+        self.assertEqual(self.gen["unique_claim_evidence"]([older, newer, dict(older)]),
+                         [older, newer], "SAME_WORDS_DISTINCT_SOURCE_MUST_SURVIVE")
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))
