@@ -296,6 +296,14 @@ def summarize_chunk(chunk, trace):
     raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
 
 
+def unique_claim_evidence(facts):
+    # Equal wording can summarize distinct decisions or sources.
+    unique={}
+    for fact in facts:
+        unique.setdefault((fact["summary"],fact["evidence"]),fact)
+    return list(unique.values())
+
+
 def main():
     os.umask(0o077)
     ap=argparse.ArgumentParser(description=__doc__)
@@ -334,7 +342,7 @@ def main():
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")
                         if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
                             raise ValueError("OPENWIKI_SUMMARY_STALE")
-                        unique=list({f["summary"]:f for f in facts}.values())
+                        unique=unique_claim_evidence(facts)
                         write_json(dest,{"version":VERSION,"slug":slug,"title":item["title"],
                                   "source_sha":item["sha256"],"model":MODEL,"items":unique})
                         trace["updated"]+=1
