@@ -122,6 +122,26 @@ def valid_cache(path, item, text=None):
         return False
 
 
+def checked_cache_upgrade(path,slug,item,text):
+    """Reuse current model facts only when all retained evidence is literal."""
+    if path.is_symlink() or not valid_cache(path,item) or h(text.encode("utf-8"))!=item["sha256"]:
+        return None
+    try:
+        value=json.loads(path.read_bytes())
+        facts=value["items"]
+        if ((value["slug"],value["title"])!=(slug,item["title"])
+                or type(facts) is not list or not facts
+                or any(type(x) is not dict or set(x)!={"summary","evidence"}
+                       or type(x["summary"]) is not str or type(x["evidence"]) is not str
+                       or not 4<=len(x["summary"])<=145 or not 4<=len(x["evidence"])<=1024
+                       or x["evidence"] not in text or SECRET.search(x["summary"])
+                       or re.search(r"https?://|[\r\n<>]",x["summary"]) for x in facts)):
+            return None
+        return dict(value,items=append_source_anchors(facts,text))
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
+
+
 def markdown_sections(text):
     """Keep nonempty sections independent, preserving exact source bytes."""
     offset = start = 0
@@ -399,11 +419,21 @@ def main():
             fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
             entries=json.loads((REPO/"sources/index.json").read_bytes())
             candidates=[]
+            rewrites=[]
             for slug,item in entries.items():
                 dest=model_cache/(slug+".json")
                 raw=safe_source(slug,item)
-                if not valid_cache(dest,item,raw.decode("utf-8")):
-                    candidates.append((slug,item,raw,dest))
+                text=raw.decode("utf-8")
+                if not valid_cache(dest,item,text):
+                    anchored=checked_cache_upgrade(dest,slug,item,text)
+                    if anchored is None:
+                        candidates.append((slug,item,raw,dest))
+                    else:
+                        rewrites.append((item,dest,anchored))
+            for item,dest,anchored in rewrites[:args.max_notes]:
+                if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
+                    raise ValueError("OPENWIKI_SUMMARY_STALE")
+                write_json(dest,anchored)
         retry_path=HERE/"summary-retry.json"
         try:
             retry=json.loads(retry_path.read_bytes())
@@ -415,10 +445,13 @@ def main():
         retry={slug:rec for slug,rec in retry.items()
                if isinstance(rec,dict) and rec.get("source_sha")==pending.get(slug) and slug in pending}
         candidates=retry_order(candidates,retry)
-        trace={"sources":len(entries),"pending_before":len(candidates),"updated":0,"calls":0,"failed":0}
-        if candidates:
+        reused=min(len(rewrites),args.max_notes)
+        trace={"sources":len(entries),"pending_before":len(candidates)+len(rewrites),
+               "updated":reused,"calls":0,"failed":0,"anchors_refreshed":reused}
+        targets=candidates[:args.max_notes-reused]
+        if targets:
             with model():
-                for slug,item,raw,dest in candidates[:args.max_notes]:
+                for slug,item,raw,dest in targets:
                     facts=[]
                     try:
                         for chunk in batches(raw.decode("utf-8")):

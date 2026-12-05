@@ -118,6 +118,36 @@ class TestLocalPipeline(unittest.TestCase):
         path.write_text(json.dumps(dict(body,items=facts)))
         self.assertTrue(self.gen["valid_cache"](path,note,raw))
 
+    def test_verified_cache_anchors_do_not_call_local_model_again(self):
+        raw = ("**現行狀態｜2026-12-06 04:01 台北核對**：純模擬已驗。"
+               "14／14 都送原策略。\nGitHub Actions 9876543210")
+        self.note["sha256"]=hashlib.sha256(raw.encode()).hexdigest()
+        (self.src/self.note["path"]).write_text(raw)
+        (self.mirror/self.note["source"]).write_text(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:self.note}))
+        dest=self.state/"ready"/(self.slug+".json")
+        prior=dict(version=1,slug=self.slug,title=self.note["title"],model="qwen3:1.7b",
+                   source_sha=self.note["sha256"],
+                   items=[dict(summary="模擬已驗。",evidence="純模擬已驗。")])
+        dest.write_text(json.dumps(prior))
+        main=self.gen["main"]
+        with patch.dict(main.__globals__, {"model":lambda:self.fail("VERIFIED_CACHE_MUST_NOT_RERUN_MODEL")}), \
+             patch("sys.argv", ["generate.py","--max-notes","1"]):
+            main()
+        upgraded=json.loads(dest.read_text())
+        self.assertEqual(upgraded["items"][-2],prior["items"][0])
+        self.assertIn("14／14",upgraded["items"][1]["summary"])
+        self.assertIn("9876543210",upgraded["items"][-1]["summary"])
+        self.assertEqual(self.pub["canonical_ready"]({self.slug:self.note})[self.slug],upgraded)
+        # A current hash is not authority for unrelated evidence or metadata.
+        bad=dict(prior,items=[dict(summary="有結果。",evidence="無對應證據")])
+        dest.write_text(json.dumps(bad))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+        dest.write_text(json.dumps(dict(prior,title="相似的其他筆記")))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+        dest.write_text(json.dumps(dict(prior,source_sha="a"*64)))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))
