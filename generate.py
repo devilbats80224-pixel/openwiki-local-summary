@@ -79,6 +79,36 @@ def append_action_references(facts, text):
     return facts
 
 
+def append_source_anchors(facts, text):
+    """Preserve source-marked current facts without inferring new state."""
+    protected=[]
+    fence=None
+    for line in text.splitlines():
+        fence_token=re.match(r" {0,3}(`{3,}|~{3,})(.*)$",line)
+        if fence is not None:
+            if (fence_token and fence_token[1][0]==fence[0]
+                    and len(fence_token[1])>=len(fence) and not fence_token[2].strip()):
+                fence=None
+            continue
+        if fence_token:
+            fence=fence_token[1]
+            continue
+        if not re.match(r"^\*\*現行狀態｜[^*]{1,70}\*\*[：:]",line):
+            continue
+        for exact in re.split(r"(?<=。)",line,maxsplit=2)[:2]:
+            exact=exact.strip()
+            # These are literal first sentences, not model paraphrases. Drop
+            # links but retain their displayed names and explicit qualifiers.
+            summary=re.sub(r"\[([^\]\r\n]+)\]\(https?://[^)\s]+\)",r"\1",exact)
+            summary=summary.replace("**","")
+            if (4<=len(summary)<=145 and 4<=len(exact)<=1024
+                    and not SECRET.search(exact) and not re.search(r"https?://|[<>]",summary)):
+                entry=dict(summary=summary,evidence=exact)
+                if entry not in protected:protected.append(entry)
+    anchored=protected+[x for x in facts if x not in protected]
+    return append_action_references(anchored,text)
+
+
 def valid_cache(path, item, text=None):
     if not path.is_file():
         return False
@@ -87,7 +117,7 @@ def valid_cache(path, item, text=None):
         if (x["version"], x["source_sha"], x["model"]) != (VERSION,item["sha256"],MODEL):
             return False
         return text is None or (isinstance(x["items"],list)
-                                and append_action_references(x["items"],text)==x["items"])
+                                and append_source_anchors(x["items"],text)==x["items"])
     except (ValueError, KeyError, TypeError):
         return False
 
@@ -396,7 +426,7 @@ def main():
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")
                         if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
                             raise ValueError("OPENWIKI_SUMMARY_STALE")
-                        unique=unique_claim_evidence(append_action_references(facts,raw.decode("utf-8")))
+                        unique=unique_claim_evidence(append_source_anchors(facts,raw.decode("utf-8")))
                         write_json(dest,{"version":VERSION,"slug":slug,"title":item["title"],
                                   "source_sha":item["sha256"],"model":MODEL,"items":unique})
                         trace["updated"]+=1

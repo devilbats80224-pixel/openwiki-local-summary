@@ -94,6 +94,30 @@ class TestLocalPipeline(unittest.TestCase):
         self.assertEqual([i["summary"] for i in result], ["GitHub Actions 執行編號：1122334455"])
         self.assertTrue(all(i["evidence"] in raw for i in result))
 
+    def test_verified_current_marker_missing_from_same_sha_cache(self):
+        raw = ("## 狀態\n"
+               "**現行狀態｜2026-12-06 04:01 台北核對**："
+               "[#233](https://github.com/example/repo/pull/233) 已在純模擬接手。"
+               "14／14 送交原策略，沒有進場訊號。\n"
+               "```md\n**現行狀態｜假的**：這是程式內的舊例，不可當現況。\n```\n")
+        note = dict(self.note, sha256=hashlib.sha256(raw.encode()).hexdigest())
+        path=self.state/"ready"/(self.slug+".json")
+        body=dict(version=1,source_sha=note["sha256"],model="qwen3:1.7b",
+                  items=[dict(summary="舊例不可當現況。",evidence="不可當現況。")])
+        path.write_text(json.dumps(body))
+        self.assertFalse(self.gen["valid_cache"](path,note,raw),
+                         "SAME_SHA_WITHOUT_MARKED_CURRENT_STATUS_IS_STALE")
+        facts=self.gen["append_source_anchors"](body["items"],raw)
+        self.assertEqual(len(facts),3)
+        self.assertIn("04:01",facts[0]["summary"])
+        self.assertIn("#233",facts[0]["summary"])
+        self.assertIn("14／14",facts[1]["summary"])
+        self.assertTrue(all(x["evidence"] in raw and "https://" not in x["summary"]
+                            for x in facts))
+        self.assertEqual(self.gen["append_source_anchors"](facts,raw),facts)
+        path.write_text(json.dumps(dict(body,items=facts)))
+        self.assertTrue(self.gen["valid_cache"](path,note,raw))
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))
