@@ -72,6 +72,82 @@ class TestLocalPipeline(unittest.TestCase):
         separate = "### 下一項\n另一段完整的待辦資訊。\n"
         self.assertEqual(list(self.gen["batches"](source+separate)), [source,separate])
 
+    def test_missing_explicit_action_reference_needs_selective_refresh(self):
+        raw = "一般數字 66666666。 GitHub Actions 9876543210，全部通過。"
+        note = dict(self.note, sha256=hashlib.sha256(raw.encode()).hexdigest())
+        f = self.state/"ready"/(self.slug+".json")
+        body = dict(version=1, source_sha=note["sha256"], model="qwen3:1.7b",
+                    items=[dict(summary="測試已通過。", evidence="全部通過。")])
+        f.write_text(json.dumps(body))
+        self.assertFalse(self.gen["valid_cache"](f,note,raw))
+        anchors=self.gen["append_action_references"](body["items"],raw)
+        self.assertEqual(anchors[-1],dict(summary="GitHub Actions 執行編號：9876543210",
+                                         evidence="Actions 9876543210"))
+        self.assertEqual(len(anchors),2)
+        self.assertEqual(self.gen["append_action_references"](anchors,raw),anchors)
+        f.write_text(json.dumps(dict(body,items=anchors)))
+        self.assertTrue(self.gen["valid_cache"](f,note,raw))
+
+    def test_public_action_links_are_cited_without_copying_links_or_numbers_outside_context(self):
+        raw = "只有時間 9876543210。 [原記錄](https://github.com/example/repo/actions/runs/1122334455)"
+        result = self.gen["append_action_references"]([],raw)
+        self.assertEqual([i["summary"] for i in result], ["GitHub Actions 執行編號：1122334455"])
+        self.assertTrue(all(i["evidence"] in raw for i in result))
+
+    def test_verified_current_marker_missing_from_same_sha_cache(self):
+        raw = ("## 狀態\n"
+               "**現行狀態｜2026-12-06 04:01 台北核對**："
+               "[#233](https://github.com/example/repo/pull/233) 已在純模擬接手。"
+               "14／14 送交原策略，沒有進場訊號。\n"
+               "```md\n**現行狀態｜假的**：這是程式內的舊例，不可當現況。\n```\n")
+        note = dict(self.note, sha256=hashlib.sha256(raw.encode()).hexdigest())
+        path=self.state/"ready"/(self.slug+".json")
+        body=dict(version=1,source_sha=note["sha256"],model="qwen3:1.7b",
+                  items=[dict(summary="舊例不可當現況。",evidence="不可當現況。")])
+        path.write_text(json.dumps(body))
+        self.assertFalse(self.gen["valid_cache"](path,note,raw),
+                         "SAME_SHA_WITHOUT_MARKED_CURRENT_STATUS_IS_STALE")
+        facts=self.gen["append_source_anchors"](body["items"],raw)
+        self.assertEqual(len(facts),3)
+        self.assertIn("04:01",facts[0]["summary"])
+        self.assertIn("#233",facts[0]["summary"])
+        self.assertIn("14／14",facts[1]["summary"])
+        self.assertTrue(all(x["evidence"] in raw and "https://" not in x["summary"]
+                            for x in facts))
+        self.assertEqual(self.gen["append_source_anchors"](facts,raw),facts)
+        path.write_text(json.dumps(dict(body,items=facts)))
+        self.assertTrue(self.gen["valid_cache"](path,note,raw))
+
+    def test_verified_cache_anchors_do_not_call_local_model_again(self):
+        raw = ("**現行狀態｜2026-12-06 04:01 台北核對**：純模擬已驗。"
+               "14／14 都送原策略。\nGitHub Actions 9876543210")
+        self.note["sha256"]=hashlib.sha256(raw.encode()).hexdigest()
+        (self.src/self.note["path"]).write_text(raw)
+        (self.mirror/self.note["source"]).write_text(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:self.note}))
+        dest=self.state/"ready"/(self.slug+".json")
+        prior=dict(version=1,slug=self.slug,title=self.note["title"],model="qwen3:1.7b",
+                   source_sha=self.note["sha256"],
+                   items=[dict(summary="模擬已驗。",evidence="純模擬已驗。")])
+        dest.write_text(json.dumps(prior))
+        main=self.gen["main"]
+        with patch.dict(main.__globals__, {"model":lambda:self.fail("VERIFIED_CACHE_MUST_NOT_RERUN_MODEL")}), \
+             patch("sys.argv", ["generate.py","--max-notes","1"]):
+            main()
+        upgraded=json.loads(dest.read_text())
+        self.assertEqual(upgraded["items"][-2],prior["items"][0])
+        self.assertIn("14／14",upgraded["items"][1]["summary"])
+        self.assertIn("9876543210",upgraded["items"][-1]["summary"])
+        self.assertEqual(self.pub["canonical_ready"]({self.slug:self.note})[self.slug],upgraded)
+        # A current hash is not authority for unrelated evidence or metadata.
+        bad=dict(prior,items=[dict(summary="有結果。",evidence="無對應證據")])
+        dest.write_text(json.dumps(bad))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+        dest.write_text(json.dumps(dict(prior,title="相似的其他筆記")))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+        dest.write_text(json.dumps(dict(prior,source_sha="a"*64)))
+        self.assertIsNone(self.gen["checked_cache_upgrade"](dest,self.slug,self.note,raw))
+
     def test_long_note_batches_are_lossless(self):
         raw=("測試長句。"*150+"\n")*12
         chunks=list(self.gen["batches"](raw))

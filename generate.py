@@ -55,14 +55,91 @@ def safe_source(slug, item):
     return raw
 
 
-def valid_cache(path, item):
+_ACTION_REFERENCE = re.compile(
+    r"(?i)(?:\bActions(?:[ \t]+run)?[ \t#:]+|/actions/runs/)([0-9]{5,16})(?![0-9])"
+)
+
+
+def append_action_references(facts, text):
+    # These identifiers are direct references, not model-inferred results.
+    # Evidence stays literal; the resulting summary does not inject a URL.
+    facts = list(facts)
+    observed = set()
+    for match in _ACTION_REFERENCE.finditer(text):
+        number = match[1]
+        if number in observed:
+            continue
+        observed.add(number)
+        numeric = re.compile(r"(?<![0-9])" + number + r"(?![0-9])")
+        if any(type(f) is dict and all(
+                type(f.get(k)) is str and numeric.search(f[k]) for k in ("summary", "evidence"))
+                for f in facts):
+            continue
+        facts.append(dict(summary=f"GitHub Actions 執行編號：{number}", evidence=match[0]))
+    return facts
+
+
+def append_source_anchors(facts, text):
+    """Preserve source-marked current facts without inferring new state."""
+    protected=[]
+    fence=None
+    for line in text.splitlines():
+        fence_token=re.match(r" {0,3}(`{3,}|~{3,})(.*)$",line)
+        if fence is not None:
+            if (fence_token and fence_token[1][0]==fence[0]
+                    and len(fence_token[1])>=len(fence) and not fence_token[2].strip()):
+                fence=None
+            continue
+        if fence_token:
+            fence=fence_token[1]
+            continue
+        if not re.match(r"^\*\*現行狀態｜[^*]{1,70}\*\*[：:]",line):
+            continue
+        for exact in re.split(r"(?<=。)",line,maxsplit=2)[:2]:
+            exact=exact.strip()
+            # These are literal first sentences, not model paraphrases. Drop
+            # links but retain their displayed names and explicit qualifiers.
+            summary=re.sub(r"\[([^\]\r\n]+)\]\(https?://[^)\s]+\)",r"\1",exact)
+            summary=summary.replace("**","")
+            if (4<=len(summary)<=145 and 4<=len(exact)<=1024
+                    and not SECRET.search(exact) and not re.search(r"https?://|[<>]",summary)):
+                entry=dict(summary=summary,evidence=exact)
+                if entry not in protected:protected.append(entry)
+    anchored=protected+[x for x in facts if x not in protected]
+    return append_action_references(anchored,text)
+
+
+def valid_cache(path, item, text=None):
     if not path.is_file():
         return False
     try:
         x = json.loads(path.read_bytes())
-        return (x["version"], x["source_sha"], x["model"]) == (VERSION,item["sha256"],MODEL)
+        if (x["version"], x["source_sha"], x["model"]) != (VERSION,item["sha256"],MODEL):
+            return False
+        return text is None or (isinstance(x["items"],list)
+                                and append_source_anchors(x["items"],text)==x["items"])
     except (ValueError, KeyError, TypeError):
         return False
+
+
+def checked_cache_upgrade(path,slug,item,text):
+    """Reuse current model facts only when all retained evidence is literal."""
+    if path.is_symlink() or not valid_cache(path,item) or h(text.encode("utf-8"))!=item["sha256"]:
+        return None
+    try:
+        value=json.loads(path.read_bytes())
+        facts=value["items"]
+        if ((value["slug"],value["title"])!=(slug,item["title"])
+                or type(facts) is not list or not facts
+                or any(type(x) is not dict or set(x)!={"summary","evidence"}
+                       or type(x["summary"]) is not str or type(x["evidence"]) is not str
+                       or not 4<=len(x["summary"])<=145 or not 4<=len(x["evidence"])<=1024
+                       or x["evidence"] not in text or SECRET.search(x["summary"])
+                       or re.search(r"https?://|[\r\n<>]",x["summary"]) for x in facts)):
+            return None
+        return dict(value,items=append_source_anchors(facts,text))
+    except (OSError,ValueError,TypeError,KeyError):
+        return None
 
 
 def markdown_sections(text):
@@ -342,10 +419,21 @@ def main():
             fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
             entries=json.loads((REPO/"sources/index.json").read_bytes())
             candidates=[]
+            rewrites=[]
             for slug,item in entries.items():
                 dest=model_cache/(slug+".json")
-                if not valid_cache(dest,item):
-                    candidates.append((slug,item,safe_source(slug,item),dest))
+                raw=safe_source(slug,item)
+                text=raw.decode("utf-8")
+                if not valid_cache(dest,item,text):
+                    anchored=checked_cache_upgrade(dest,slug,item,text)
+                    if anchored is None:
+                        candidates.append((slug,item,raw,dest))
+                    else:
+                        rewrites.append((item,dest,anchored))
+            for item,dest,anchored in rewrites[:args.max_notes]:
+                if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
+                    raise ValueError("OPENWIKI_SUMMARY_STALE")
+                write_json(dest,anchored)
         retry_path=HERE/"summary-retry.json"
         try:
             retry=json.loads(retry_path.read_bytes())
@@ -357,10 +445,13 @@ def main():
         retry={slug:rec for slug,rec in retry.items()
                if isinstance(rec,dict) and rec.get("source_sha")==pending.get(slug) and slug in pending}
         candidates=retry_order(candidates,retry)
-        trace={"sources":len(entries),"pending_before":len(candidates),"updated":0,"calls":0,"failed":0}
-        if candidates:
+        reused=min(len(rewrites),args.max_notes)
+        trace={"sources":len(entries),"pending_before":len(candidates)+len(rewrites),
+               "updated":reused,"calls":0,"failed":0,"anchors_refreshed":reused}
+        targets=candidates[:args.max_notes-reused]
+        if targets:
             with model():
-                for slug,item,raw,dest in candidates[:args.max_notes]:
+                for slug,item,raw,dest in targets:
                     facts=[]
                     try:
                         for chunk in batches(raw.decode("utf-8")):
@@ -368,7 +459,7 @@ def main():
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")
                         if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
                             raise ValueError("OPENWIKI_SUMMARY_STALE")
-                        unique=unique_claim_evidence(facts)
+                        unique=unique_claim_evidence(append_source_anchors(facts,raw.decode("utf-8")))
                         write_json(dest,{"version":VERSION,"slug":slug,"title":item["title"],
                                   "source_sha":item["sha256"],"model":MODEL,"items":unique})
                         trace["updated"]+=1
