@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from urllib.parse import quote
 
 package=Path(sys.argv[1]).resolve()
 version=json.loads((package/"package.json").read_text())["version"]
@@ -17,7 +18,7 @@ python=sys.executable
 node=shutil.which("node")
 assert node
 with tempfile.TemporaryDirectory() as temp:
-    root=Path(temp)
+    root=Path(temp).resolve()
     source=root/"source"; source.mkdir()
     state=root/"state"; state.mkdir()
     ready=state/"ready"; ready.mkdir()
@@ -32,6 +33,17 @@ with tempfile.TemporaryDirectory() as temp:
     new="Synthetic fixture: the apple is bright orange."
     f=source/"Example.md"; f.write_text("# Example\n\n"+demo+"\n")
     (source/"Second.md").write_text("# Second\n\nA separate synthetic note.\n")
+    sibling=source/"交易"; sibling.mkdir()
+    target=sibling/"驗收.md"
+    target.write_text("# 驗收\n\n## 交易檢查\n\nSynthetic target.\n")
+    peer=source/"偏好.md"; peer.write_text("# 偏好\n")
+    href=quote(peer.name)
+    sibling_href="../"+quote(target.relative_to(source).as_posix())+"#"+quote("交易檢查")
+    sub=source/"規則"; sub.mkdir()
+    cross=sub/"橋接.md"; cross.write_text(f"# 橋接\n\n[同層外]({sibling_href})\n")
+    same=source/"連結.md"
+    same.write_text(f"# 連結\n\n[同層]({href})\n\n`[原樣]({href})`\n\n```md\n[程式碼]({href})\n```\n\n[外站](https://example.test/{href})\n")
+    page_for=lambda rel: live/"obsidian-mirror-wiki"/"openwiki"/(sha256(rel.encode()).hexdigest()[:16]+".md")
     slug=sha256(f.name.encode()).hexdigest()[:16]
     mirror=live/"obsidian-mirror-wiki"
     page=mirror/"openwiki"/f"summary-{slug}.md"
@@ -45,6 +57,8 @@ with tempfile.TemporaryDirectory() as temp:
     old="ok=call('submit_plan',**claim_plan(rid,mode,'raw',plan,deletes))"
     assert legacy.count(old)==1
     legacy=legacy.replace(old,"ok=call('submit_plan',runId=rid,pages=plan,deletePages=deletes)")
+    legacy=legacy.replace("raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()})", "pass")
+    legacy=legacy.replace("normalized-markdown-v3-relative-links", "normalized-markdown-v2")
     old_code=root/"legacy.py"; old_code.write_text(legacy)
     def run(path,expected=True):
         result=subprocess.run([python,"-I","-B",str(path)],env=env,capture_output=True,text=True,timeout=120)
@@ -67,6 +81,18 @@ with tempfile.TemporaryDirectory() as temp:
     assert page.read_bytes()==before
     assert "OPENWIKI_OBSIDIAN_SYNC_PASS" in run(code/"raw_sync.py").stdout
     assert new in rawfile.read_text()
+    raw_same=page_for(same.name).read_text()
+    assert f"[同層]({page_for(peer.name).name})" in raw_same, "same-directory percent-encoded target was not resolved"
+    target_page=page_for(target.relative_to(source).as_posix())
+    assert f"[同層外]({target_page.name}#{quote('交易檢查')})" in page_for(cross.relative_to(source).as_posix()).read_text(), "relative sibling target or its anchor was lost"
+    assert f"`[原樣]({href})`" in raw_same and f"[程式碼]({href})" in raw_same and f"https://example.test/{href}" in raw_same
+    assert "broken internal link" not in page_for(cross.relative_to(source).as_posix()).read_text(), "native reader rejected the sibling href or anchor"
+    index=next(i for i,line in enumerate(raw_same.splitlines()) if line.startswith("[同層]"))
+    assert "broken internal link" not in raw_same.splitlines()[index-1]
+    target.unlink()
+    assert "OPENWIKI_OBSIDIAN_SYNC_PASS" in run(code/"raw_sync.py").stdout
+    assert f"[同層外]({sibling_href})" in page_for(cross.relative_to(source).as_posix()).read_text()
+    assert not target_page.exists()
     assert b"apple is blue" in page.read_bytes(), "raw sync must not overwrite a generated summary"
     assert not old_lock.exists()
     assert "OPENWIKI_OBSIDIAN_NO_CHANGE" in run(code/"raw_sync.py").stdout
