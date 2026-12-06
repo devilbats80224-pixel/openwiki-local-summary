@@ -8,7 +8,8 @@ root=settings["serving"]
 import hashlib
 import fcntl
 import re
-from urllib.parse import quote
+import posixpath
+from urllib.parse import quote, unquote, urlsplit
 fixture=root/'obsidian-mirror-wiki'
 cli=root/'cli/node_modules/openwiki/dist/cli/cli.js'
 env={'PATH':'/usr/local/bin:/usr/bin:/bin','HOME':str(root/'fake-home'),'OPENWIKI_CONFIG_DIR':str(root/'config'),'OPENWIKI_TELEMETRY_DISABLED':'1','DO_NOT_TRACK':'1','LANGSMITH_TRACING':'false'}
@@ -39,6 +40,50 @@ def git(*args, **kw):
 def connect():
     send('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'obsidian-readback','version':'1'}})
     send('notifications/initialized',{},False)
+# Match the ordinary inline note links used by the vault. Leave images,
+# reference links, escaped syntax, code spans/blocks and external links alone.
+_INLINE = re.compile(
+    r"(?P<code>(?P<ticks>`+)[^\n]*?(?P=ticks)(?!`))"
+    r"|(?<![!\\])\[(?P<label>[^\[\]\n]+)\]\((?P<href>[^\s()]+)\)"
+)
+
+def relative_note_links(raw, origin, by_path):
+    fence=None
+    def link(match):
+        if match.group("code"):
+            return match[0]
+        href=match.group("href")
+        try:
+            uri=urlsplit(href)
+            if uri.scheme or uri.netloc or uri.query or not uri.path:
+                return match[0]
+            path=unquote(uri.path,errors="strict")
+        except (UnicodeError, ValueError):
+            return match[0]
+        if path.startswith("/") or not path.endswith(".md") or any(ord(c)<32 or c=="\\" for c in path):
+            return match[0]
+        resolved=posixpath.normpath(posixpath.join(posixpath.dirname(origin),path))
+        target=by_path.get(resolved)
+        if target is None:
+            return match[0]
+        _, sep, fragment=href.partition("#")
+        return f"[{match.group('label')}]({target}.md{sep}{fragment})"
+    result=[]
+    for line in raw.splitlines(keepends=True):
+        marker=re.match(r"^ {0,3}(`{3,}|~{3,})([^\r\n]*)",line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence=None
+            result.append(line)
+        elif marker:
+            fence=marker[1]
+            result.append(line)
+        elif line.startswith(("    ","\t")):
+            result.append(line)
+        else:
+            result.append(_INLINE.sub(link,line))
+    return "".join(result)
+
 def main():
     connect()
     if len(sys.argv)>1 and sys.argv[1]=='query':
@@ -68,6 +113,17 @@ def main():
     git('add','--',marker.name)
     if git('diff','--cached','--name-only','--',marker.name).strip():
         git('commit','-qm','Record scoped OpenWiki adapter policy','--',marker.name)
+    render_marker=fixture/'openwiki-raw-render-policy.json'
+    render_policy=b'{"policy":"relative-source-links-v1","schema":1}\n'
+    if render_marker.exists():
+        if render_marker.is_symlink() or render_marker.read_bytes()!=render_policy:
+            raise ValueError('OPENWIKI_RAW_RENDER_POLICY_CONFLICT')
+    else:
+        with render_marker.open('xb') as out:out.write(render_policy)
+    git('add','--',render_marker.name)
+    policy_changed=bool(git('diff','--cached','--name-only','--',render_marker.name).strip())
+    if policy_changed:
+        git('commit','-qm','Record native raw-link policy','--',render_marker.name)
     meta={}
     for f in sorted(source.rglob('*.md')):
         assert not f.is_symlink() and f.resolve().is_relative_to(source)
@@ -91,39 +147,7 @@ def main():
     git('add','-A','--','sources')
     diff=git('diff','--cached','--name-only','--','sources').splitlines()
     if diff:git('commit','-qm','Snapshot formal Obsidian notes')
-    render_rev='normalized-markdown-v2'
-    success=root/(fixture.name+'.receipt')
-    head=git('rev-parse','HEAD').strip()
-    stamp=render_rev+' '+head+'\n'
-    artifact_ok=(fixture/'openwiki/quickstart.md').exists() and all((fixture/f'openwiki/{slug}.md').exists() for slug in meta)
-    if success.exists() and success.read_text()==stamp and artifact_ok:
-        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
-    rebuild=not success.exists() or not success.read_text().startswith(render_rev+' ') or not artifact_ok
-    mode='init' if rebuild else 'update'
-    start=call('begin',root=str(fixture),mode=mode,language='zh-TW',force=rebuild)
-    if start['status']=='noop':
-        success.write_text(stamp)
-        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
-    rid=start['runId']
-    pages={'/openwiki/quickstart.md':('正式筆記目錄','sources/index.json')}
-    changed=set(diff)|set(start.get('changedPaths',[]))
-    for slug,x in meta.items():
-        page=f'/openwiki/{slug}.md'
-        if mode=='init' or x['source'] in changed or page in start.get('claimIssuePages',[]):
-            pages[page]=(x['title'],x['source'])
-    deletes=[f'/openwiki/{p.stem}' + '.md' for p in (fixture/'openwiki').glob('*.md')
-             if re.fullmatch('[a-f0-9]{16}',p.stem) and p.stem not in meta]
-    plan=[{'path':page,'title':t,'purpose':'唯讀鏡像與可驗證來源','seedPaths':[ref]} for page,(t,ref) in pages.items()]
-    ok=call('submit_plan',**claim_plan(rid,mode,'raw',plan,deletes))
-    assert ok['status']=='accepted',ok
-    done=[]
-    while True:
-        n=call('next_page',runId=rid)
-        if n['status']=='complete':break
-        job=n['job']
-        page=job['path']
-        if page not in pages:raise ValueError("OPENWIKI_RAW_SCOPE")
-        t,ref=pages[page]
+    def render(t,ref):
         if ref.endswith('.json'):
             body='\n'.join(f"- [{x['title']}]({slug}.md)" for slug,x in meta.items())
         else:
@@ -144,12 +168,62 @@ def main():
                     if heading: dest+='#'+quote(heading)
                     return f'[{label}]({dest})'
                 return label
+            raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()})
             raw=re.sub(r'\[\[([^\]\n]+)\]\]',wiki_link,raw)
             body=f"Obsidian 正本：{x['path']}\n\n"+raw
+        return f'# {t}\n\n{body}\n'.encode('utf-8')
+    all_pages={'/openwiki/quickstart.md':('正式筆記目錄','sources/index.json')}
+    all_pages.update({f"/openwiki/{slug}.md":(x["title"],x["source"]) for slug,x in meta.items()})
+    rendered={page:render(*facts) for page,facts in all_pages.items()}
+    # Persist the desired per-page output separately: native OpenWiki adds
+    # its own annotations/frontmatter to the served pages on publication.
+    render_receipt=root/(fixture.name+'.raw-render.json')
+    try:
+        previous=json.loads(render_receipt.read_text()) if render_receipt.is_file() else {}
+    except (UnicodeError, ValueError):
+        previous={}
+    fingerprints={page:hashlib.sha256(data).hexdigest() for page,data in rendered.items()}
+    stale={page for page,digest in fingerprints.items()
+           if not isinstance(previous,dict) or previous.get(page)!=digest
+           or not (fixture/page.lstrip("/")).is_file()}
+    render_rev='normalized-markdown-v3-relative-links'
+    success=root/(fixture.name+'.receipt')
+    head=git('rev-parse','HEAD').strip()
+    stamp=render_rev+' '+head+'\n'
+    artifact_ok=(fixture/'openwiki/quickstart.md').exists() and all((fixture/f'openwiki/{slug}.md').exists() for slug in meta)
+    if success.exists() and success.read_text()==stamp and artifact_ok and not stale:
+        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
+    rebuild=not artifact_ok or (bool(stale) and not diff and not policy_changed and success.exists() and success.read_text().startswith(render_rev+' '))
+    mode='init' if rebuild else 'update'
+    start=call('begin',root=str(fixture),mode=mode,language='zh-TW',force=rebuild)
+    if start['status']=='noop':
+        if stale:raise ValueError('OPENWIKI_RAW_STALE_ON_NATIVE_NOOP')
+        success.write_text(stamp)
+        print('OPENWIKI_OBSIDIAN_NO_CHANGE',len(meta));return
+    rid=start['runId']
+    pages={'/openwiki/quickstart.md':('正式筆記目錄','sources/index.json')}
+    changed=set(diff)|set(start.get('changedPaths',[]))
+    for slug,x in meta.items():
+        page=f'/openwiki/{slug}.md'
+        if mode=='init' or page in stale or x['source'] in changed or page in start.get('claimIssuePages',[]):
+            pages[page]=(x['title'],x['source'])
+    deletes=[f'/openwiki/{p.stem}' + '.md' for p in (fixture/'openwiki').glob('*.md')
+             if re.fullmatch('[a-f0-9]{16}',p.stem) and p.stem not in meta]
+    plan=[{'path':page,'title':t,'purpose':'唯讀鏡像與可驗證來源','seedPaths':[ref]} for page,(t,ref) in pages.items()]
+    ok=call('submit_plan',**claim_plan(rid,mode,'raw',plan,deletes))
+    assert ok['status']=='accepted',ok
+    done=[]
+    while True:
+        n=call('next_page',runId=rid)
+        if n['status']=='complete':break
+        job=n['job']
+        page=job['path']
+        if page not in pages:raise ValueError("OPENWIKI_RAW_SCOPE")
+        t,ref=pages[page]
         dest=fixture/page.lstrip('/')
         dest.parent.mkdir(exist_ok=True)
         # Markdown search index stores the original content without LLM summarization.
-        dest.write_text(f'# {t}\n\n{body}\n',encoding='utf-8')
+        dest.write_bytes(rendered[page])
         report=call('inspect_page_claims',runId=rid,jobId=job['id']) if job.get('existingClaimCount',0) else {}
         oldids=[x.get('id') or x.get('claimId') for x in (report.get('claims') or job.get('claimsRequiringAttention',[]))]
         claim={'statement':f'{t}的來源為 {ref}。','evidence':[{'resource':'repo://'+ref}]}
@@ -161,6 +235,7 @@ def main():
     for slug,x in meta.items():
         assert hashlib.sha256((fixture/x['source']).read_bytes()).hexdigest()==x['sha256']
         assert (fixture/f'openwiki/{slug}.md').is_file()
+    render_receipt.write_text(json.dumps(fingerprints,sort_keys=True)+'\n')
     success.write_text(stamp)
     print('OPENWIKI_OBSIDIAN_SYNC_PASS',len(meta),'notes',len(done),'pages_written')
 try:
