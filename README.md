@@ -11,3 +11,11 @@ Set `OPENWIKI_SUMMARY_SETTINGS` to a private JSON file with these absolute path 
 A changed source can make its existing derived summary stale while the raw mirror is updating. Both update producers now ask OpenWiki 0.9.0 to defer out-of-scope Claim jobs. Raw updates only own the inventory and raw pages; the summary publisher only works on source-verified summary pages. Deferred Claims are not marked current. The original notes remain read-only. Do not delete the native run state after an interruption: first verify the persisted run and use native source-drift invalidation in an isolated rehearsal before a live cutover.
 
 Based on `4a995d7`. This fixes a cross-producer collision, not a local-model response-format failure. Tests reproduce both planning directions with synthetic pages; the installed native package runs in GitHub Actions without personal data.
+
+### Interrupted local generation
+A verified prefix of a note is kept in the configured private state, outside the
+published pages. A later run resumes only on the exact source and generation
+recipe; each cached quotation is checked against the same original fragment.
+`--max-new-chunks 1` bounds new fragments per note for a constrained machine.
+The normal publication guard still requires every fragment and a current source.
+No generated evidence or local settings belong in Git.
