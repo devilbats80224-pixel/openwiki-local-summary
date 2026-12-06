@@ -407,10 +407,63 @@ def unique_claim_evidence(facts):
     return list(unique.values())
 
 
+def verified_fragment_items(items, chunk):
+    return (type(items) is list and 1 <= len(items) <= 6 and all(
+        type(item) is dict and set(item) == {"summary", "evidence"}
+        and type(item["summary"]) is str and 4 <= len(item["summary"]) <= 145
+        and type(item["evidence"]) is str and 5 <= len(item["evidence"]) <= 100
+        and item["evidence"] in chunk
+        and not SECRET.search(item["summary"])
+        and not re.search(r"https?://|[\r\n<>]", item["summary"])
+        for item in items
+    ))
+
+
+def collect_verified_fragments(directory, slug, item, text, trace, max_new=None):
+    """Store an exact contiguous prefix privately; return nothing until complete."""
+    if not re.fullmatch(r"[0-9a-f]{16}", slug) or h(text.encode()) != item["sha256"]:
+        raise ValueError("OPENWIKI_SUMMARY_SOURCE_CHANGED")
+    path = directory / (slug + ".json")
+    if (directory.is_symlink() or path.is_symlink()
+            or path.with_suffix(".pending").is_symlink()):
+        raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+    chunks = list(batches(text))
+    recipe = h((h((CODE / "generate.py").read_bytes()) + MODEL + PIN).encode())
+    key = dict(recipe=recipe, source_sha=item["sha256"], slug=slug,
+               source_path=item["path"])
+    try:
+        saved = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        saved = {}
+    prefix = []
+    if isinstance(saved, dict) and all(saved.get(k) == v for k, v in key.items()):
+        records = saved.get("fragments")
+        if isinstance(records, list) and len(records) <= len(chunks):
+            for record, chunk in zip(records, chunks):
+                if (not isinstance(record, dict) or record.get("hash") != h(chunk.encode())
+                        or not verified_fragment_items(record.get("items"), chunk)):
+                    break
+                prefix.append(record)
+    trace["fragments_reused"] = trace.get("fragments_reused", 0) + len(prefix)
+    remaining = chunks[len(prefix):]
+    for chunk in remaining[:max_new]:
+        found = summarize_chunk(chunk, trace)
+        if not verified_fragment_items(found, chunk):
+            raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
+        prefix.append(dict(hash=h(chunk.encode()), items=found))
+        write_json(path, dict(key, fragments=prefix))
+        trace["fragments_checked"] = trace.get("fragments_checked", 0) + 1
+    if len(prefix) != len(chunks):
+        return None
+    return [fact for fragment in prefix for fact in fragment["items"]]
+
+
 def main():
     os.umask(0o077)
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--max-notes",type=int,choices=range(1,5),default=1)
+    ap.add_argument("--max-new-chunks",type=int,choices=range(1,65),
+                    help="Bound freshly verified fragments per note; incomplete notes stay private.")
     args=ap.parse_args()
     with (HERE/"generate.lock").open("a") as scope:
         fcntl.flock(scope,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -450,12 +503,17 @@ def main():
                "updated":reused,"calls":0,"failed":0,"anchors_refreshed":reused}
         targets=candidates[:args.max_notes-reused]
         if targets:
+            partial=HERE/"fragment-progress"
+            if partial.is_symlink():
+                raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+            partial.mkdir(mode=0o700,exist_ok=True)
             with model():
                 for slug,item,raw,dest in targets:
-                    facts=[]
                     try:
-                        for chunk in batches(raw.decode("utf-8")):
-                            facts+=summarize_chunk(chunk,trace)
+                        facts=collect_verified_fragments(partial,slug,item,raw.decode("utf-8"),
+                                                         trace,args.max_new_chunks)
+                        if facts is None:
+                            continue
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")
                         if h((SOURCE/item["path"]).read_bytes())!=item["sha256"]:
                             raise ValueError("OPENWIKI_SUMMARY_STALE")
