@@ -44,3 +44,27 @@ jobs:
             { echo '### Native OpenWiki lifecycle recovery failed'; echo 'Expected legacy collision, scoped recovery, unchanged original, correct summary and idempotent repeat.'; tail -36 "$p/recovery.log"; } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "24.11.1"
+      - name: Exercise exact nested heading and canonical search-to-read contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          p="$RUNNER_TEMP/openwiki-native-fixture/node_modules/openwiki/dist"
+          r="$RUNNER_TEMP/openwiki-native-fixture/retrieval"
+          mkdir -p "$r"
+          if node tests/native_connector_retrieval.mjs "$p/integrations/core/retrieval-tools.js" >"$r/red.log" 2>&1 ||
+             ! grep -Fq 'exact title is first, with raw page and dated child anchor' "$r/red.log"; then
+            { echo '### Unpatched OpenWiki regression failed to discriminate'; echo 'Expected failure: exact dated child cannot be followed from ranked result.'; tail -20 "$r/red.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! (python -B connector_retrieval_patch.py \
+                  "$p/retrieval/wiki.js" "$p/retrieval/wiki.candidate.js" \
+                  "$p/integrations/core/retrieval-tools.js" "$p/integrations/core/retrieval-tools.candidate.js" &&
+                mv "$p/retrieval/wiki.candidate.js" "$p/retrieval/wiki.js" &&
+                node tests/native_connector_retrieval.mjs "$p/integrations/core/retrieval-tools.candidate.js") >"$r/green.log" 2>&1; then
+            { echo '### Patched OpenWiki search-to-read regression failed'; echo 'Expected: exact dated nested heading, shallow control, local summaries, managed canonical raw readback and older generic search.'; tail -20 "$r/green.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
