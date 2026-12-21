@@ -84,15 +84,66 @@ def relative_note_links(raw, origin, by_path):
             result.append(_INLINE.sub(link,line))
     return "".join(result)
 
+def source_has_conflict(body):
+    # Fence detection applies only before a potential conflict starts: real
+    # conflicting branches can themselves insert/delete unbalanced fences.
+    fence = None
+    width = separator = 0
+    for line in body.splitlines():
+        if width:
+            if line.rstrip() == '=' * width:
+                separator = width
+            elif separator and re.fullmatch('>' * width + r'[ \t]+\S.*', line):
+                return True
+            elif (m := re.fullmatch(r'(<{3,})[ \t]+\S.*', line)):
+                width, separator = len(m[1]), 0
+            continue
+        if (m := re.fullmatch(r' {0,3}(`{3,}|~{3,})(.*)', line)):
+            delimiter, tail = m.groups()
+            if fence:
+                if delimiter[0] == fence[0] and len(delimiter) >= len(fence) and not tail.strip():
+                    fence = None
+            elif delimiter[0] == '~' or '`' not in tail:
+                fence = delimiter
+            continue
+        if not fence and (m := re.fullmatch(r'(<{3,})[ \t]+\S.*', line)):
+            width = len(m[1])
+    return False
+
+
+def source_batch(source):
+    def assert_merged():
+        # A Git failure is not equivalent to an empty unmerged list.
+        pending = subprocess.check_output(
+            ['git','-C',str(source),'ls-files','-u','-z','--','.'],
+            stderr=subprocess.PIPE,
+        )
+        if pending:
+            raise ValueError('OPENWIKI_RAW_SOURCE_CONFLICT: unmerged curated source')
+    assert_merged()
+    batch = []
+    for f in sorted(source.rglob('*.md')):
+        assert not f.is_symlink() and f.resolve().is_relative_to(source)
+        raw = f.read_bytes()
+        body = raw.decode('utf-8')
+        if source_has_conflict(body):
+            raise ValueError('OPENWIKI_RAW_SOURCE_CONFLICT: conflict markers in curated source')
+        batch.append((f, raw, body))
+    assert_merged()
+    return batch
+
+
 def main():
-    connect()
     if len(sys.argv)>1 and sys.argv[1]=='query':
+        connect()
         for q in sys.argv[2:]:
             print(json.dumps({'q':q,'result':call('search',root=str(fixture),query=q,limit=3)},ensure_ascii=False))
         return
     source=settings["source"]
     assert source.is_dir() and source.resolve()==source
     assert root.is_dir() and root.resolve()==root and source.stat().st_dev==root.stat().st_dev
+    batch = source_batch(source)
+    connect()
     (fixture/'sources').mkdir(exist_ok=True)
     init=not (fixture/'.git').exists()
     if init:git('init','-q')
@@ -125,12 +176,9 @@ def main():
     if policy_changed:
         git('commit','-qm','Record native raw-link policy','--',render_marker.name)
     meta={}
-    for f in sorted(source.rglob('*.md')):
-        assert not f.is_symlink() and f.resolve().is_relative_to(source)
+    for f,raw,body in batch:
         rel=f.relative_to(source).as_posix()
         slug=hashlib.sha256(rel.encode()).hexdigest()[:16]
-        raw=f.read_bytes()
-        body=raw.decode('utf-8')
         if re.search(r'-----BEGIN [^-\n]*PRIVATE KEY-----|\bsk-(?:proj-)?[A-Za-z0-9_-]{20,}',body):
             raise ValueError('Credential pattern found; stop before mirroring')
         sp=f'sources/{slug}.md'
