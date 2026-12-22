@@ -1,6 +1,6 @@
 """Incremental and local-only render of the formal Obsidian mirror."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -419,7 +419,7 @@ def verified_fragment_items(items, chunk):
     ))
 
 
-def collect_verified_fragments(directory, slug, item, text, trace, max_new=None):
+def collect_verified_fragments(directory, slug, item, text, trace, max_new=None, *, compute=None):
     """Store an exact contiguous prefix privately; return nothing until complete."""
     if not re.fullmatch(r"[0-9a-f]{16}", slug) or h(text.encode()) != item["sha256"]:
         raise ValueError("OPENWIKI_SUMMARY_SOURCE_CHANGED")
@@ -446,8 +446,9 @@ def collect_verified_fragments(directory, slug, item, text, trace, max_new=None)
                 prefix.append(record)
     trace["fragments_reused"] = trace.get("fragments_reused", 0) + len(prefix)
     remaining = chunks[len(prefix):]
+    compute = summarize_chunk if compute is None else compute
     for chunk in remaining[:max_new]:
-        found = summarize_chunk(chunk, trace)
+        found = compute(chunk, trace)
         if not verified_fragment_items(found, chunk):
             raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
         prefix.append(dict(hash=h(chunk.encode()), items=found))
@@ -507,11 +508,26 @@ def main():
             if partial.is_symlink():
                 raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
             partial.mkdir(mode=0o700,exist_ok=True)
-            with model():
+            with ExitStack() as local:
+                started = False
+                startup_error = None
+                def compute_missing(chunk, trace):
+                    nonlocal started, startup_error
+                    if startup_error is not None:
+                        raise startup_error
+                    if not started:
+                        try:
+                            local.enter_context(model())
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            startup_error = exc
+                            raise
+                        started = True
+                    return summarize_chunk(chunk, trace)
+
                 for slug,item,raw,dest in targets:
                     try:
                         facts=collect_verified_fragments(partial,slug,item,raw.decode("utf-8"),
-                                                         trace,args.max_new_chunks)
+                                                         trace,args.max_new_chunks,compute=compute_missing)
                         if facts is None:
                             continue
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")

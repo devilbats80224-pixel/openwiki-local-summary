@@ -16,6 +16,8 @@ Based on `4a995d7`. This fixes a cross-producer collision, not a local-model res
 A verified prefix of a note is kept in the configured private state, outside the
 published pages. A later run resumes only on the exact source and generation
 recipe; each cached quotation is checked against the same original fragment.
+A completed verified fragment checkpoint can finish the ready summary without
+starting the local model again.
 `--max-new-chunks 1` bounds new fragments per note for a constrained machine.
 The normal publication guard still requires every fragment and a current source.
 No generated evidence or local settings belong in Git.
