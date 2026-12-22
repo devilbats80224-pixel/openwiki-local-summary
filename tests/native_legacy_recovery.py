@@ -69,6 +69,16 @@ with tempfile.TemporaryDirectory() as temp:
         ready_path=ready/f"{slug}.json"
         ready_path.write_text(json.dumps({"title":"Example","slug":slug,"model":"qwen3:1.7b",
             "source_sha":sha256(f.read_bytes()).hexdigest(),"items":[{"summary":text,"evidence":text}]}))
+    def source_git(*args, stdin=None):
+        return subprocess.check_output(
+            ["git","-C",str(source),"-c","user.name=Synthetic Fixture",
+             "-c","user.email=fixture@example.invalid","-c","core.hooksPath=/dev/null",*args],
+            input=stdin,
+        )
+    (source/"FencedExample.md").write_text("# Demo\n\n```text\n<<<<<<< left\none\n=======\ntwo\n>>>>>>> right\n```\n")
+    source_git("init","-q")
+    source_git("add",".")
+    source_git("commit","-qm","Synthetic source")
     assert "OPENWIKI_OBSIDIAN_SYNC_PASS" in run(old_code).stdout
     stage(demo)
     assert json.loads(run(code/"publish.py").stdout)["written"]==1
@@ -102,4 +112,26 @@ with tempfile.TemporaryDirectory() as temp:
     assert new in page.read_text() and sha256(f.read_bytes()).hexdigest() in page.read_text()
     assert new in f.read_text() and not old_lock.exists()
     assert json.loads(run(code/"publish.py").stdout)["written"]==0
+    def immutable_publication():
+        watched=[*sorted((mirror/"sources").glob("*")),
+                 *sorted((mirror/"openwiki").glob("*.md")),
+                 *sorted(live.glob("*.receipt")), *sorted(live.glob("*.raw-render.json"))]
+        return {str(x.relative_to(live)):sha256(x.read_bytes()).hexdigest() for x in watched if x.is_file()}
+    saved=immutable_publication()
+    f.write_bytes(b"# Example\r\n<<<<<<<<<< left\r\none\r\n|||||||||| base\r\nold\r\n==========\r\ntwo\r\n>>>>>>>>>> right\r\n")
+    source_git("add",f.name)
+    assert not source_git("ls-files","-u"), "marker case must have a stage-zero index"
+    err=run(code/"raw_sync.py",False)
+    assert "OPENWIKI_RAW_SOURCE_CONFLICT" in err.stderr and immutable_publication()==saved
+    f.write_text("# Example\n\n"+new+"\n")
+    source_git("add",f.name)
+    blob=source_git("rev-parse",":"+f.name).strip()
+    name=f.name.encode()
+    entries=b"0 "+b"0"*len(blob)+b"\t"+name+b"\n"
+    for stage_id in (b"1",b"2",b"3"):
+        entries+=b"100644 "+blob+b" "+stage_id+b"\t"+name+b"\n"
+    source_git("update-index","--index-info",stdin=entries)
+    assert len(source_git("ls-files","-u").splitlines())==3
+    err=run(code/"raw_sync.py",False)
+    assert "OPENWIKI_RAW_SOURCE_CONFLICT" in err.stderr and immutable_publication()==saved
 print("OPENWIKI_NATIVE_LEGACY_RECOVERY_RAW_SUMMARY_IDEMPOTENT_PASS")
