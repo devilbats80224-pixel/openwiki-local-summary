@@ -1,4 +1,5 @@
 """Publish ready source-checked model summaries beside the original OpenWiki notes."""
+import argparse
 from hashlib import sha256
 import fcntl
 import json
@@ -80,7 +81,25 @@ def render(slug,x):
             f"- 本機模型：{x['model']}。\n").encode()
 
 
-def publish():
+def current_summary_pages():
+    """Return only source-current, receipt-matching formal summary leaves."""
+    entries=json.loads((REPO/"sources/index.json").read_bytes())
+    ready=canonical_ready(entries)
+    receipt=REPO/".git/openwiki-summary-receipt.json"
+    if not receipt.is_file():
+        return set()
+    prior=json.loads(receipt.read_bytes())
+    out=set()
+    for slug, data in ready.items():
+        page=f"openwiki/summary-{slug}.md"
+        file=REPO/page
+        if (file.is_file() and not file.is_symlink()
+                and prior.get(slug)=={"render_sha":h(render(slug,data)),"page_sha":h(file.read_bytes())}):
+            out.add(page)
+    return out
+
+
+def publish(*, preserve_existing=False):
     if git("remote").strip():raise ValueError("OPENWIKI_SUMMARY_REMOTE_NOT_ALLOWED")
     source_index=REPO/"sources/index.json"
     entries=json.loads(source_index.read_bytes())
@@ -94,21 +113,30 @@ def publish():
         f=snapshots/(slug+".json")
         raw=(dump({"sourceSha":x["source_sha"],"model":x["model"],"pageSha":h(render(slug,x))})+"\n").encode()
         if not f.exists() or f.read_bytes()!=raw:f.write_bytes(raw)
-    for f in snapshots.glob("*.json"):
-        if SLUG.fullmatch(f.stem) and f.stem not in ready:f.unlink()
+    if not preserve_existing:
+        for f in snapshots.glob("*.json"):
+            if SLUG.fullmatch(f.stem) and f.stem not in ready:f.unlink()
     receipt=REPO/".git/openwiki-summary-receipt.json"
     rec=json.loads(receipt.read_bytes()) if receipt.exists() else {}
     def is_current(slug,x):
         page=pages/f"summary-{slug}.md"
         return page.is_file() and rec.get(slug)=={"render_sha":h(render(slug,x)),"page_sha":h(page.read_bytes())}
     changed={slug:x for slug,x in ready.items() if not is_current(slug,x)}
-    delete=[f"/openwiki/{f.name}" for f in pages.glob("summary-*.md")
-            if (m:=PAGE.fullmatch(f.name)) and m[1] not in ready]
-    git("add","-A","--","summary_inputs")
-    diff=git("diff","--cached","--name-only","--","summary_inputs")
-    if diff:git("commit","-qm","Track private source-matched OpenWiki summaries","--","summary_inputs")
+    stale=[f"/openwiki/{f.name}" for f in pages.glob("summary-*.md")
+           if (m:=PAGE.fullmatch(f.name)) and m[1] not in ready]
+    delete=[] if preserve_existing else stale
+    marker_scope=sorted(f"summary_inputs/{slug}.json" for slug in ready) if preserve_existing else ["summary_inputs"]
+    if marker_scope:
+        git("add","-A","--",*marker_scope)
+        diff=git("diff","--cached","--name-only","--",*marker_scope)
+        if diff:git("commit","-qm","Track private source-matched OpenWiki summaries","--",*marker_scope)
+    def status(written):
+        result={"written":written,"removed":len(delete),"published":len(ready),"sources":len(entries)}
+        if preserve_existing:
+            result["retained_stale"]=len(stale)
+        return result
     if not changed and not delete:
-        return {"written":0,"removed":0,"published":len(ready),"sources":len(entries)}
+        return status(0)
     p=subprocess.Popen([str(SETTING["node"]),str(CLI),"mcp","--host","codex"],
                        cwd=REPO,env=ENV,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
@@ -146,10 +174,12 @@ def publish():
         assert written==len(changed) and all(not (REPO/x.lstrip("/")).exists() for x in delete)
         now={slug:{"render_sha":h(render(slug,x)),
                    "page_sha":h((pages/f"summary-{slug}.md").read_bytes())} for slug,x in ready.items()}
+        if preserve_existing:
+            now=rec|now
         tmp=receipt.with_suffix(".pending")
         tmp.write_text(dump(now)+"\n")
         os.replace(tmp,receipt)
-        return {"written":written,"removed":len(delete),"published":len(ready),"sources":len(entries)}
+        return status(written)
     finally:
         p.terminate()
         p.wait(timeout=12)
@@ -157,7 +187,11 @@ def publish():
 
 if __name__=="__main__":
     os.umask(0o077)
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--preserve-existing",action="store_true",
+        help="Retain inaccessible stale leaves; use only with verified formal reader freshness guard.")
+    args=parser.parse_args()
     with (LIVE/(REPO.name+".lock")).open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        res=publish()
+        res=publish(preserve_existing=args.preserve_existing)
         print(dump(res),flush=True)

@@ -21,3 +21,45 @@ starting the local model again.
 `--max-new-chunks 1` bounds new fragments per note for a constrained machine.
 The normal publication guard still requires every fragment and a current source.
 No generated evidence or local settings belong in Git.
+
+### Preserve pending summaries without serving old text as current
+
+Only enable `publish.py --preserve-existing` after the formal read wrapper
+uses the current-source receipt guard below. This mode publishes complete,
+source-matched ready leaves; it never deletes existing summary pages, their
+markers, or their prior receipts. `retained_stale` counts preserved leaves
+that the current reader must not return. It does not update original notes
+or raw pages, and does not turn a private partial fragment into a ready leaf.
+
+The existing owner-local read wrapper must use its already pinned formal
+mirror, source settings, and native read-only transport. At its scoped
+`tools/call` boundary, use `reader_scope.guarded_mcp_result` with the existing native
+read/search callback and `publish.current_summary_pages`. Both the source
+file and raw mirror must match the current source SHA, and the published
+page and receipt must match the ready render. A direct stale-summary read
+returns only `withheld_stale_summary`; search drops results referencing a
+stale summary. Regenerate BOTH the MCP structured result and text envelope
+from that guarded payload; passing the original native response would leak
+stale content. Keep the existing wrapper's shared publication lock, scope,
+and read-only tool permissions. No new user entry, listener, or service.
+
+The owner can prepare the pair without changing the registered reader:
+`python -I -B reader_scope.py STOCK_READER EXPECTED_STOCK_SHA OUTPUT --bind-stock-release SEALED_RELEASE`.
+This checks the exact old bytes and stock dispatch anchors, compiles the
+candidate, and writes only a new destination. Use the existing owner-only
+formal reader directory for a separately reviewed staged candidate (the
+stock program locates the mirror relative to its own location). After
+validating the sealed release and pinned stock hash, an authorized owner
+can replace only that existing reader file; do not change registration.
+Preserve its old bytes, permissions, and hash as an exact revert. Verify a
+new normal native connection before enabling preserve-existing publication.
+If the native readback fails, CAS-restore the old wrapper bytes and leave
+the publisher inactive. Hosted fixtures use synthetic messages only; optional
+local verification can exercise the actual stock bytes on a temporary mirror.
+
+Close a rollout only after the isolated native regression and both actual
+formal-reader assertions: one unchanged exact summary still reads, and a
+known stale summary cannot be returned either directly or through search.
+If an external/alternate reader remains pointed at an evaluation mirror, it
+does not establish formal freshness. Do not activate the publisher or
+change any registered reader merely by merging this code.

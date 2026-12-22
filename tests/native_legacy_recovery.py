@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,7 @@ with tempfile.TemporaryDirectory() as temp:
     demo="Synthetic fixture: the apple is blue."
     new="Synthetic fixture: the apple is bright orange."
     f=source/"Example.md"; f.write_text("# Example\n\n"+demo+"\n")
-    (source/"Second.md").write_text("# Second\n\nA separate synthetic note.\n")
+    second=source/"Second.md"; second.write_text("# Second\n\nSynthetic sibling old fact.\n")
     sibling=source/"交易"; sibling.mkdir()
     target=sibling/"驗收.md"
     target.write_text("# 驗收\n\n## 交易檢查\n\nSynthetic target.\n")
@@ -60,15 +61,17 @@ with tempfile.TemporaryDirectory() as temp:
     legacy=legacy.replace("raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()})", "pass")
     legacy=legacy.replace("normalized-markdown-v3-relative-links", "normalized-markdown-v2")
     old_code=root/"legacy.py"; old_code.write_text(legacy)
-    def run(path,expected=True):
-        result=subprocess.run([python,"-I","-B",str(path)],env=env,capture_output=True,text=True,timeout=120)
+    def run(path,expected=True,*args):
+        result=subprocess.run([python,"-I","-B",str(path),*args],env=env,capture_output=True,text=True,timeout=120)
         if (result.returncode==0)!=expected:
             raise AssertionError(f"{path.name}: expected success={expected}, rc={result.returncode}\n{result.stdout}\n{result.stderr}")
         return result
-    def stage(text):
-        ready_path=ready/f"{slug}.json"
-        ready_path.write_text(json.dumps({"title":"Example","slug":slug,"model":"qwen3:1.7b",
-            "source_sha":sha256(f.read_bytes()).hexdigest(),"items":[{"summary":text,"evidence":text}]}))
+    second_slug=sha256(second.name.encode()).hexdigest()[:16]
+    second_page=mirror/"openwiki"/f"summary-{second_slug}.md"
+    def stage(text,*,file=f,key=slug):
+        ready_path=ready/f"{key}.json"
+        ready_path.write_text(json.dumps({"title":file.stem,"slug":key,"model":"qwen3:1.7b",
+            "source_sha":sha256(file.read_bytes()).hexdigest(),"items":[{"summary":text,"evidence":text}]}))
     def source_git(*args, stdin=None):
         return subprocess.check_output(
             ["git","-C",str(source),"-c","user.name=Synthetic Fixture",
@@ -81,9 +84,16 @@ with tempfile.TemporaryDirectory() as temp:
     source_git("commit","-qm","Synthetic source")
     assert "OPENWIKI_OBSIDIAN_SYNC_PASS" in run(old_code).stdout
     stage(demo)
-    assert json.loads(run(code/"publish.py").stdout)["written"]==1
+    stage("Synthetic sibling old fact.",file=second,key=second_slug)
+    assert json.loads(run(code/"publish.py").stdout)["written"]==2
     before=page.read_bytes()
+    sibling_before=second_page.read_bytes()
+    sibling_marker=mirror/"summary_inputs"/f"{second_slug}.json"
+    marker_before=sibling_marker.read_bytes()
+    receipt_path=mirror/".git/openwiki-summary-receipt.json"
+    sibling_receipt=json.loads(receipt_path.read_bytes())[second_slug]
     f.write_text("# Example\n\n"+new+"\n")
+    second.write_text("# Second\n\nSynthetic sibling revised fact.\n")
     raw_error=run(old_code,False)
     assert "OPENWIKI_RAW_SCOPE" in raw_error.stderr,raw_error.stderr
     old_lock=mirror/"openwiki/.run.json"
@@ -107,11 +117,75 @@ with tempfile.TemporaryDirectory() as temp:
     assert not old_lock.exists()
     assert "OPENWIKI_OBSIDIAN_NO_CHANGE" in run(code/"raw_sync.py").stdout
     stage(new)
-    status=json.loads(run(code/"publish.py").stdout)
-    assert status["written"]==1 and status["removed"]==0
+    status=json.loads(run(code/"publish.py",True,"--preserve-existing").stdout)
+    assert status["written"]==1 and status["removed"]==0 and status["retained_stale"]==1
+    assert second_page.read_bytes()==sibling_before and sibling_marker.read_bytes()==marker_before
+    assert json.loads(receipt_path.read_bytes())[second_slug]==sibling_receipt
     assert new in page.read_text() and sha256(f.read_bytes()).hexdigest() in page.read_text()
     assert new in f.read_text() and not old_lock.exists()
-    assert json.loads(run(code/"publish.py").stdout)["written"]==0
+    assert json.loads(run(code/"publish.py",True,"--preserve-existing").stdout)["written"]==0
+    os.environ["OPENWIKI_SUMMARY_SETTINGS"]=str(cfg)
+    pub=runpy.run_path(str(code/"publish.py"))
+    scope=runpy.run_path(str(code/"reader_scope.py"))
+    gl=pub["publish"].__globals__
+    native=subprocess.Popen([node, str(gl["CLI"]),"mcp","--host","local-reader"],
+        cwd=mirror,env=gl["ENV"],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+    try:
+        pub["send"](native,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},
+          "clientInfo":{"name":"freshness-fixture","version":"1"}})
+        pub["send"](native,"notifications/initialized",{},False)
+        def call(name,args):
+            return pub["c"](native,name,root=str(mirror),**args)
+        fresh=lambda:pub["current_summary_pages"]()
+        read=dict(page=f"openwiki/{second_page.name}",sections=["來源"])
+        assert sha256(b"# Second\n\nSynthetic sibling old fact.\n").hexdigest() in json.dumps(call("read",read))
+        assert scope["guard_call"](call,"read",read,fresh)=={"status":"withheld_stale_summary"}
+        req=dict(page=f"openwiki/{page.name}",sections=["來源"])
+        assert sha256(f.read_bytes()).hexdigest() in json.dumps(scope["guard_call"](call,"read",req,fresh))
+        query={"query":"Synthetic sibling old fact","limit":20}
+        assert second_page.name in json.dumps(call("search",query),ensure_ascii=False)
+        results=scope["guard_call"](call,"search",query,fresh)
+        assert second_page.name not in json.dumps(results,ensure_ascii=False)
+        def raw_tool(name,args):
+            return pub["send"](native,"tools/call",{"name":name,"arguments":{**args,"root":str(mirror)}})
+        wrapped=scope["guarded_mcp_result"]("openwiki_search",query,raw_tool,fresh)
+        assert second_page.name not in json.dumps(wrapped,ensure_ascii=False)
+        assert json.loads(wrapped["content"][0]["text"])==wrapped["structuredContent"]
+        wrapped=scope["guarded_mcp_result"]("openwiki_read",read,raw_tool,fresh)
+        assert wrapped["structuredContent"]=={"status":"withheld_stale_summary"}
+        assert sha256(b"# Second\n\nSynthetic sibling old fact.\n").hexdigest() not in json.dumps(wrapped)
+    finally:
+        native.terminate()
+        native.wait(timeout=12)
+    stock_path=os.environ.get("OPENWIKI_STOCK_READER_FIXTURE")
+    if stock_path:
+        stock=Path(stock_path).read_bytes()
+        pin="26f5f7650a18ec04bad832182021c78e3389ccc5415e150ce9fe8fac360e9971"
+        actual=live/"bound-reader.py"
+        actual.write_bytes(scope["bind_stock_reader"](stock,pin,code))
+        running=subprocess.Popen([python,"-I","-B",str(actual)],
+            env=os.environ,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        try:
+            pub["send"](running,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},
+              "clientInfo":{"name":"stock-route-fixture","version":"1"}})
+            pub["send"](running,"notifications/initialized",{},False)
+            listed=pub["send"](running,"tools/list",{})
+            assert {t["name"] for t in listed["tools"]}=={"openwiki_read","openwiki_search"}
+            def route(tool,requested):
+                return pub["send"](running,"tools/call",{"name":tool,"arguments":requested})
+            assert route("openwiki_read",read)["structuredContent"]=={"status":"withheld_stale_summary"}
+            assert sha256(f.read_bytes()).hexdigest() in json.dumps(route("openwiki_read",req))
+            assert rawfile.name in json.dumps(route("openwiki_search",{"query":new,"limit":20}))
+            assert second_page.name not in json.dumps(route("openwiki_search",query))
+            for tool,args in [("openwiki_read",{"page":"openwiki/quickstart.md","root":"elsewhere"}),
+                              ("other",{}),("openwiki_read",{"page":"../private.md"})]:
+                try:route(tool,args)
+                except ValueError:pass
+                else:raise AssertionError("non-permitted stock request did not fail safely")
+            print("OPENWIKI_EXACT_STOCK_READER_GUARD_PATH_PASS")
+        finally:
+            running.terminate()
+            running.wait(timeout=12)
     def immutable_publication():
         watched=[*sorted((mirror/"sources").glob("*")),
                  *sorted((mirror/"openwiki").glob("*.md")),
