@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 from runpy import run_path
 import socket
+import signal
+import threading
 import subprocess
 import time
 from urllib.error import HTTPError, URLError
@@ -27,6 +29,115 @@ VERSION = 1
 PORT = 11439
 ENDPOINT = f"http://127.0.0.1:{PORT}"
 LOCAL = build_opener(ProxyHandler({}))
+# #13 generated these exact fragments with the same byte partition, prompt,
+# model pin, options, fallback and validation. Runtime-only gating must not
+# invalidate that already checked prefix. Change this only with recipe changes.
+FRAGMENT_RECIPE_SOURCE="f322d96e26729937f8ae4e835ae5221f2e7fde764bea40c75bf6008f002e0e46"
+ACTIVE_GATE=None
+
+
+class LocalSessionPaused(RuntimeError):
+    pass
+
+
+def host_pressure():
+    """Normal macOS level plus cumulative swapouts; unreadable is not safe."""
+    pressure=subprocess.check_output(
+        ["/usr/sbin/sysctl","-n","kern.memorystatus_vm_pressure_level"],timeout=2,text=True)
+    memory=subprocess.check_output(["/usr/bin/vm_stat"],timeout=2,text=True)
+    match=re.search(r"^Swapouts:\s+(\d+)\.?",memory,re.M)
+    if not match:
+        raise ValueError("OPENWIKI_RESOURCE_UNAVAILABLE")
+    return int(pressure.strip()),int(match[1])
+
+
+class LocalSessionGuard:
+    """A single private, deadline/pressure-gated model run; no opaque logs."""
+    def __init__(self, *, seconds, probe=None, now=None):
+        self.probe=probe or host_pressure
+        self.now=now or time.monotonic
+        self.deadline=self.now()+seconds
+        self.started=self.now()
+        self.baseline=None
+        self.reason=None
+        self.events=[]
+        self.last_stage="before_session"
+        self.mutex=threading.RLock()
+
+    def check(self, phase):
+        with self.mutex:
+            if self.reason is None:
+                if self.now()>=self.deadline:
+                    self.reason="wallclock"
+                else:
+                    try:level,swapped=self.probe()
+                    except (OSError,ValueError,subprocess.SubprocessError):
+                        self.reason="resource_unavailable"
+                    else:
+                        if self.baseline is None:
+                            self.baseline=swapped
+                        if level!=1 or swapped!=self.baseline:
+                            self.reason="memory_pressure"
+                if self.reason is not None:
+                    self.events.append({"phase":phase,"event":"paused","reason":self.reason,
+                        "elapsed_ms":round((self.now()-self.started)*1000)})
+            if self.reason is not None:
+                raise LocalSessionPaused(self.reason)
+
+    def report(self, phase, event, **fields):
+        with self.mutex:
+            self.events.append({"phase":phase,"event":event,
+                "elapsed_ms":round((self.now()-self.started)*1000),**fields})
+
+    def run(self, phase, action):
+        self.check(phase)
+        self.last_stage=phase
+        self.report(phase,"start")
+        try:
+            value=action()
+        except BaseException:
+            self.check(phase)  # classify an interrupted local request correctly
+            self.report(phase,"failure")
+            raise
+        self.check(phase)
+        self.report(phase,"done")
+        return value
+
+    def remaining(self, limit):
+        return min(limit,max(.01,self.deadline-self.now()))
+
+    @contextmanager
+    def watch(self, stop_owned):
+        finished=threading.Event()
+        def monitor():
+            while not finished.wait(.4):
+                try:self.check(self.last_stage)
+                except LocalSessionPaused:
+                    stop_owned(signal.SIGTERM)
+                    if not finished.wait(1):
+                        stop_owned(signal.SIGKILL)
+                    return
+        thread=threading.Thread(target=monitor,daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            thread.join(timeout=5)
+
+    def details(self):
+        with self.mutex:
+            return {"resource_pause":self.reason,"session_elapsed_ms":round((self.now()-self.started)*1000),
+                    "stages":list(self.events)}
+
+
+@contextmanager
+def guarded_session(gate):
+    global ACTIVE_GATE
+    prior=ACTIVE_GATE
+    ACTIVE_GATE=gate
+    try:yield
+    finally:ACTIVE_GATE=prior
 
 
 def h(raw):
@@ -201,26 +312,38 @@ def model():
            "OLLAMA_MODELS":str(modeldir),"OLLAMA_HOST":f"127.0.0.1:{PORT}",
            "OLLAMA_NO_CLOUD":"1","OLLAMA_MAX_LOADED_MODELS":"1","OLLAMA_NUM_PARALLEL":"1",
            "OLLAMA_KEEP_ALIVE":"2m","OLLAMA_CONTEXT_LENGTH":"4096"}
-    proc = subprocess.Popen([str(SETTING["ollama"]),"serve"],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-    try:
-        for _ in range(30):
-            try:
-                with LOCAL.open(ENDPOINT+"/api/version",timeout=1):
-                    break
-            except OSError:
-                if proc.poll() is not None:
-                    raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_EXIT")
-                time.sleep(.4)
-        else:
-            raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_NOT_READY")
-        yield
-    finally:
-        proc.terminate()
+    gate=ACTIVE_GATE
+    proc = subprocess.Popen([str(SETTING["ollama"]),"serve"],env=env,stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,start_new_session=gate is not None)
+    def stop_owned(sig):
+        if proc.poll() is not None:return
         try:
-            proc.wait(timeout=12)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
+            if gate is not None:os.killpg(proc.pid,sig)
+            else:proc.send_signal(sig)
+        except ProcessLookupError:
+            pass
+    with ExitStack() as owner:
+        if gate is not None:owner.enter_context(gate.watch(stop_owned))
+        try:
+            for _ in range(30):
+                try:
+                    with LOCAL.open(ENDPOINT+"/api/version",timeout=1):
+                        break
+                except OSError:
+                    if gate is not None:gate.check("server_ready")
+                    if proc.poll() is not None:
+                        raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_EXIT")
+                    time.sleep(.4)
+            else:
+                raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_NOT_READY")
+            yield
+        finally:
+            stop_owned(signal.SIGTERM)
+            try:
+                proc.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                stop_owned(signal.SIGKILL)
+                proc.wait(timeout=5)
 
 
 FMT={"type":"object","properties":{"items":{"type":"array","maxItems":3,"items":{
@@ -298,8 +421,12 @@ def infer(chunk, mode=0):
                "messages":[{"role":"system","content":system},{"role":"user","content":material}]}
     q = Request(ENDPOINT+"/api/chat",data=json.dumps(request,ensure_ascii=False).encode(),
                 headers={"Content-Type":"application/json"})
-    with LOCAL.open(q,timeout=105) as f:
+    gate=ACTIVE_GATE
+    with LOCAL.open(q,timeout=gate.remaining(105) if gate is not None else 105) as f:
         out=json.load(f)
+    if (gate is not None and type(out.get("load_duration")) is int
+            and 0<=out["load_duration"]<=360_000_000_000):
+        gate.report(gate.last_stage,"native_model_load",load_ms=round(out["load_duration"]/1_000_000))
     if out.get("model")!=MODEL or not out.get("done"):
         raise ValueError("OPENWIKI_SUMMARY_MODEL_RESPONSE")
     try:
@@ -360,19 +487,22 @@ def retry_order(candidates, retry):
 
 
 def summarize_chunk(chunk, trace):
-    def ask(piece, mode):
-        trace["calls"]+=1
+    def ask(piece, mode, phase):
+        def inference():
+            trace["calls"]+=1
+            return infer(piece,mode)
         try:
-            return infer(piece,mode), None
+            gate=ACTIVE_GATE
+            return (gate.run(phase,inference) if gate else inference()), None
         except (json.JSONDecodeError,InvalidSummaryReply) as exc:
             # Give the exact ID method a chance even when decoding the
             # free-text handoff failed. Do not mask HTTP/source errors.
             return [],exc
 
-    found,first_error=ask(chunk,0)
+    found,first_error=ask(chunk,0,"first_inference")
     if found:
         return found
-    found,second_error=ask(chunk,1)
+    found,second_error=ask(chunk,1,"id_fallback")
     if found:
         return found
 
@@ -387,7 +517,7 @@ def summarize_chunk(chunk, trace):
         if all(source_excerpt_candidates(part) for part in parts):
             combined=[]
             for part in parts:
-                found,failure=ask(part,1)
+                found,failure=ask(part,1,"split_fallback")
                 if not found:
                     if failure is not None:
                         raise failure
@@ -428,7 +558,7 @@ def collect_verified_fragments(directory, slug, item, text, trace, max_new=None,
             or path.with_suffix(".pending").is_symlink()):
         raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
     chunks = list(batches(text))
-    recipe = h((h((CODE / "generate.py").read_bytes()) + MODEL + PIN).encode())
+    recipe = h((FRAGMENT_RECIPE_SOURCE + MODEL + PIN).encode())
     key = dict(recipe=recipe, source_sha=item["sha256"], slug=slug,
                source_path=item["path"])
     try:
@@ -465,7 +595,13 @@ def main():
     ap.add_argument("--max-notes",type=int,choices=range(1,5),default=1)
     ap.add_argument("--max-new-chunks",type=int,choices=range(1,65),
                     help="Bound freshly verified fragments per note; incomplete notes stay private.")
+    ap.add_argument("--guard-local-session",action="store_true",
+                    help="Guard a bounded private macOS session; requires explicit chunk cap.")
+    ap.add_argument("--max-session-seconds",type=int,choices=range(15,301),default=120)
     args=ap.parse_args()
+    if args.guard_local_session and args.max_new_chunks is None:
+        ap.error("--guard-local-session requires an explicit --max-new-chunks")
+    gate=LocalSessionGuard(seconds=args.max_session_seconds) if args.guard_local_session else None
     with (HERE/"generate.lock").open("a") as scope:
         fcntl.flock(scope,fcntl.LOCK_EX|fcntl.LOCK_NB)
         model_cache=HERE/"ready"; model_cache.mkdir(mode=0o700,exist_ok=True)
@@ -509,15 +645,20 @@ def main():
                 raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
             partial.mkdir(mode=0o700,exist_ok=True)
             with ExitStack() as local:
+                local.enter_context(guarded_session(gate))
                 started = False
                 startup_error = None
                 def compute_missing(chunk, trace):
                     nonlocal started, startup_error
                     if startup_error is not None:
                         raise startup_error
+                    if gate is not None:gate.check("chunk")
                     if not started:
                         try:
-                            local.enter_context(model())
+                            if gate is not None:
+                                gate.run("server_ready",lambda:local.enter_context(model()))
+                            else:
+                                local.enter_context(model())
                         except (OSError, ValueError, RuntimeError) as exc:
                             startup_error = exc
                             raise
@@ -538,6 +679,8 @@ def main():
                                   "source_sha":item["sha256"],"model":MODEL,"items":unique})
                         trace["updated"]+=1
                         retry.pop(slug,None)
+                    except LocalSessionPaused:
+                        break  # keep privately verified prefixes; no retry/failed-note penalty
                     except (OSError,ValueError,KeyError,TypeError) as exc:
                         trace["failed"]+=1
                         code=safe_failure_code(exc)
@@ -546,6 +689,8 @@ def main():
         if retry or retry_path.exists():
             write_json(retry_path,retry)
         trace["pending_after"]=trace["pending_before"]-trace["updated"]
+        if gate is not None:
+            trace.update(gate.details())
         write_json(HERE/"generation-status.json",trace)
         print(json.dumps(trace),flush=True)
 

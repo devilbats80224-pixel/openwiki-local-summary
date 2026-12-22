@@ -116,3 +116,107 @@ class TestSummaryFragments(unittest.TestCase):
                 main()
         self.assertEqual(set(self.pub["canonical_ready"]({self.slug:self.item})), {self.slug})
         self.assertEqual((self.src/self.item["path"]).read_text(), self.text)
+
+    def test_guarded_fallback_stops_before_second_request_and_no_text_in_stage_trace(self):
+        self.prepare()
+        g=self.gen["summarize_chunk"].__globals__
+        attempts=[]
+        gates=[]
+        def probe():
+            return 1 if len(gates)==0 else 2, 0
+        class Guard:
+            def run(self, phase, action):
+                gates.append(phase)
+                if probe()[0]==2 and len(gates)>1:
+                    raise RuntimeError("PAUSED_BY_PRESSURE")
+                return action()
+        def infer(chunk, mode):
+            attempts.append(mode)
+            return []
+        with patch.dict(g, {"infer":infer,"ACTIVE_GATE":Guard()}):
+            with self.assertRaisesRegex(RuntimeError,"PAUSED_BY_PRESSURE"):
+                self.gen["summarize_chunk"](self.first,{"calls":0})
+        self.assertEqual(attempts,[0])
+        self.assertEqual(gates,["first_inference","id_fallback"])
+
+    def test_guard_can_batch_two_fragments_with_one_start_in_existing_main(self):
+        self.prepare()
+        (self.src/self.item["path"]).write_text(self.text)
+        (self.mirror/self.item["source"]).write_text(self.text)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:self.item}))
+        main=self.gen["main"]
+        started=[]
+        checks=[]
+        from contextlib import contextmanager
+        @contextmanager
+        def model():
+            started.append(1)
+            yield
+        class Guard:
+            def __init__(self, **kwargs):pass
+            def run(self, phase, action):
+                checks.append(phase)
+                return action()
+            def check(self, phase):
+                checks.append(phase)
+            def details(self):return {}
+        def compute(chunk, trace):
+            return self.fact(chunk)
+        with patch.dict(main.__globals__, {"model":model,"summarize_chunk":compute,"LocalSessionGuard":Guard}):
+            with patch("sys.argv", ["generate.py","--guard-local-session","--max-new-chunks","2"]):
+                main()
+        self.assertEqual(started,[1])
+        self.assertEqual(checks.count("chunk"),2)
+        self.assertEqual(set(self.pub["canonical_ready"]({self.slug:self.item})),{self.slug})
+
+    def test_guard_watchdog_stops_only_its_callback_on_pressure(self):
+        import signal
+        import threading
+        Guard=self.gen["LocalSessionGuard"]
+        state=[(1,100)]
+        guard=Guard(seconds=120,probe=lambda:state[0])
+        guard.check("server_ready")
+        seen=[]
+        released=threading.Event()
+        def owned(sig):
+            seen.append(sig)
+            released.set()
+        with guard.watch(owned):
+            guard.last_stage="first_inference"
+            state[0]=(2,100)
+            self.assertTrue(released.wait(3))
+            with self.assertRaisesRegex(self.gen["LocalSessionPaused"],"memory_pressure"):
+                guard.check("first_inference")
+        self.assertEqual(seen,[signal.SIGTERM])
+        trace=guard.details()
+        self.assertEqual(trace["resource_pause"],"memory_pressure")
+        self.assertEqual(trace["stages"][0]["phase"],"first_inference")
+
+    def test_guard_deadline_prevents_future_request_and_emits_only_stage(self):
+        Guard=self.gen["LocalSessionGuard"]
+        fake_time=[0.]
+        guard=Guard(seconds=15,probe=lambda:(1,0),now=lambda:fake_time[0])
+        never=[]
+        self.assertEqual(guard.run("first_inference",lambda:1),1)
+        fake_time[0]=15.
+        with self.assertRaisesRegex(self.gen["LocalSessionPaused"],"wallclock"):
+            guard.run("id_fallback",lambda:never.append(1))
+        self.assertEqual(never,[])
+        self.assertEqual(guard.details()["stages"][-1],{
+            "phase":"id_fallback","event":"paused","reason":"wallclock","elapsed_ms":15000})
+
+    def test_previous_sealed_fragment_recipe_is_reused(self):
+        self.prepare()
+        recipe=self.gen["h"]((
+            "f322d96e26729937f8ae4e835ae5221f2e7fde764bea40c75bf6008f002e0e46"
+            +self.gen["MODEL"]+self.gen["PIN"]).encode())
+        path=self.draft/(self.slug+".json")
+        path.write_text(json.dumps(dict(recipe=recipe,source_sha=self.item["sha256"],
+            slug=self.slug,source_path=self.item["path"],fragments=[
+                dict(hash=self.gen["h"](self.first.encode()),items=self.fact(self.first))])))
+        chunks=[]
+        def compute(chunk, trace):
+            chunks.append(chunk);return self.fact(chunk)
+        items=self.resume(self.draft,self.slug,self.item,self.text,{},max_new=1,compute=compute)
+        self.assertEqual(chunks,[self.second])
+        self.assertEqual(items,self.fact(self.first)+self.fact(self.second))
