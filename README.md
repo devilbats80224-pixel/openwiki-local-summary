@@ -63,3 +63,26 @@ known stale summary cannot be returned either directly or through search.
 If an external/alternate reader remains pointed at an evaluation mirror, it
 does not establish formal freshness. Do not activate the publisher or
 change any registered reader merely by merging this code.
+
+### One bounded Mac session, multiple verified fragments
+
+Only use this resource-gated command on a quiet Mac with the sealed existing
+local model, clean loopback port, no concurrent generator/heavy job, multiple
+normal-pressure samples and stable swapouts. If a prior startup raised
+pressure, normal pressure alone does not authorize repeating it; confirm
+that competing resident load actually dropped first. Do not stop other
+services to make room or use another model.
+
+Start with `generate.py --guard-local-session --max-session-seconds 90
+--max-notes 1 --max-new-chunks 1`. Only after the first real fragment completes
+safely can the next equivalent quiet session use a small explicit higher
+fragment limit; all sequential fragments reuse one owned single-model session.
+Each fragment and every inference/fallback are checked, and the owned process
+group is stopped on pressure, new swapouts, telemetry failure or deadline.
+The status contains elapsed/server-ready/first request/ID/split phases, with
+native model load time only when returned. If startup/first load is unsafe,
+increasing the batch cannot cure it. The fragment limit does not cap individual
+inference attempts; an exact fallback may require more than one. Earlier
+verified fragments stay private until full exact-source coverage validates.
+Runtime-only guards preserve the previous exact source/chunk/evidence recipe.
+No change to model pin, context size, prompts, or the independent publisher.
