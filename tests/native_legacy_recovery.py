@@ -157,6 +157,35 @@ with tempfile.TemporaryDirectory() as temp:
     finally:
         native.terminate()
         native.wait(timeout=12)
+    stock_path=os.environ.get("OPENWIKI_STOCK_READER_FIXTURE")
+    if stock_path:
+        stock=Path(stock_path).read_bytes()
+        pin="26f5f7650a18ec04bad832182021c78e3389ccc5415e150ce9fe8fac360e9971"
+        actual=live/"bound-reader.py"
+        actual.write_bytes(scope["bind_stock_reader"](stock,pin,code))
+        running=subprocess.Popen([python,"-I","-B",str(actual)],
+            env=os.environ,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        try:
+            pub["send"](running,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},
+              "clientInfo":{"name":"stock-route-fixture","version":"1"}})
+            pub["send"](running,"notifications/initialized",{},False)
+            listed=pub["send"](running,"tools/list",{})
+            assert {t["name"] for t in listed["tools"]}=={"openwiki_read","openwiki_search"}
+            def route(tool,requested):
+                return pub["send"](running,"tools/call",{"name":tool,"arguments":requested})
+            assert route("openwiki_read",read)["structuredContent"]=={"status":"withheld_stale_summary"}
+            assert sha256(f.read_bytes()).hexdigest() in json.dumps(route("openwiki_read",req))
+            assert rawfile.name in json.dumps(route("openwiki_search",{"query":new,"limit":20}))
+            assert second_page.name not in json.dumps(route("openwiki_search",query))
+            for tool,args in [("openwiki_read",{"page":"openwiki/quickstart.md","root":"elsewhere"}),
+                              ("other",{}),("openwiki_read",{"page":"../private.md"})]:
+                try:route(tool,args)
+                except ValueError:pass
+                else:raise AssertionError("non-permitted stock request did not fail safely")
+            print("OPENWIKI_EXACT_STOCK_READER_GUARD_PATH_PASS")
+        finally:
+            running.terminate()
+            running.wait(timeout=12)
     def immutable_publication():
         watched=[*sorted((mirror/"sources").glob("*")),
                  *sorted((mirror/"openwiki").glob("*.md")),

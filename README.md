@@ -43,6 +43,20 @@ from that guarded payload; passing the original native response would leak
 stale content. Keep the existing wrapper's shared publication lock, scope,
 and read-only tool permissions. No new user entry, listener, or service.
 
+The owner can prepare the pair without changing the registered reader:
+`python -I -B reader_scope.py STOCK_READER EXPECTED_STOCK_SHA OUTPUT --bind-stock-release SEALED_RELEASE`.
+This checks the exact old bytes and stock dispatch anchors, compiles the
+candidate, and writes only a new destination. Use the existing owner-only
+formal reader directory for a separately reviewed staged candidate (the
+stock program locates the mirror relative to its own location). After
+validating the sealed release and pinned stock hash, an authorized owner
+can replace only that existing reader file; do not change registration.
+Preserve its old bytes, permissions, and hash as an exact revert. Verify a
+new normal native connection before enabling preserve-existing publication.
+If the native readback fails, CAS-restore the old wrapper bytes and leave
+the publisher inactive. Hosted fixtures use synthetic messages only; optional
+local verification can exercise the actual stock bytes on a temporary mirror.
+
 Close a rollout only after the isolated native regression and both actual
 formal-reader assertions: one unchanged exact summary still reads, and a
 known stale summary cannot be returned either directly or through search.
