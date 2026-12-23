@@ -102,3 +102,34 @@ exclusive lock and neither registration nor scope changes. This does not modify
 the installed wrapper. Existing old reader sessions must end normally before
 claiming sync is restored; test a fresh normal connection and both raw and
 summary guards against the same canonical source. Never delete the lock file.
+
+### Local source index when model startup cannot safely run
+
+The optional `generate.py --source-extractive --max-notes 1` path is
+not a model summary. It does not start the server or change its resource
+gates. It creates a separate owner-local `ready-extractive` leaf containing
+a deterministic, exact whole-source span inventory (character offsets,
+UTF-8 byte start/end, digest and line), complete safe literal excerpts, and explicit original references
+for omitted paragraphs/code/table/HTML/link-bearing text. The published
+page is a compact **來源摘錄索引（非模型摘要）**: headings, representative
+literal sentences and source-marked current anchors, direct Actions
+identifiers (not success assertions), and references to the remaining full
+original units. It reuses the authoritative raw mirror instead of copying
+the entire note. It cannot claim semantic/model completion.
+
+The existing current model ready record always takes precedence and is
+never rewritten by extractive mode. The publisher/reader must use the
+same reviewed release: they rederive the exact extractive inventory from
+the current source bytes and mirror before treating a complete extractive
+leaf as ready, distinguish its producer in the marker and native Claim,
+and use the unchanged source-current/page-receipt guard. No partial/stale
+leaf becomes current. Existing model scopes, prompts and guard remain.
+
+When a later guarded model run sees an older checkpoint, it may reuse
+only an explicit verified fragment from the same note, recipe and exact
+immutable prior source (local Git history, bounded lookup) if its complete
+chunk bytes are unchanged and unique in both versions. Old ready-summary
+facts alone are not fragment receipts. A revision-specific checkpoint
+preserves the distinct prior receipt even when zero chunks match or the
+prior history lookup is unavailable, and makes interrupted reuse resumable without replacing earlier evidence. No model is started to
+recover exact historical fragments.
