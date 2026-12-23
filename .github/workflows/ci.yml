@@ -24,6 +24,33 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.11"
+          cache: false
+          check-latest: false
+      - name: Exact public Ollama chat template (synthetic requests only)
+        shell: bash
+        env:
+          GOTOOLCHAIN: local
+          GO111MODULE: "off"
+          GOPROXY: "off"
+          GOSUMDB: "off"
+        run: |
+          set -euo pipefail
+          export OPENWIKI_TEMPLATE_PROOF_DIR="$RUNNER_TEMP/openwiki-template-proof"
+          # Test fixture directory is this run's exact new directory only.
+          test ! -e "$OPENWIKI_TEMPLATE_PROOF_DIR" && test ! -L "$OPENWIKI_TEMPLATE_PROOF_DIR"
+          trap 'rm -f -- "$OPENWIKI_TEMPLATE_PROOF_DIR/template.txt" "$OPENWIKI_TEMPLATE_PROOF_DIR/case.json"; rmdir -- "$OPENWIKI_TEMPLATE_PROOF_DIR" 2>/dev/null || true' EXIT
+          if ! python -B tests/ollama_template_synthetic.py "$OPENWIKI_TEMPLATE_PROOF_DIR" 2>&1 | tee "$RUNNER_TEMP/template-metadata.log"; then
+            { echo '### Public template metadata or synthetic request capture failed'; echo 'Expected exact bounded metadata and two synthetic requests; actual first stage held.'; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          if ! go test -count=1 -v tests/ollama_template_synthetic_test.go 2>&1 | tee "$RUNNER_TEMP/template-render.log"; then
+            { echo '### Exact synthetic template render failed'; echo 'Expected Go1.26.11 exact prompt and no-think/BOS/special-mode assertions; actual first failing assertion:'; tail -20 "$RUNNER_TEMP/template-render.log"; } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
       - name: Verify both scoped plans against OpenWiki 0.9.0
         shell: bash
         run: |

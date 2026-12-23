@@ -133,3 +133,26 @@ facts alone are not fragment receipts. A revision-specific checkpoint
 preserves the distinct prior receipt even when zero chunks match or the
 prior history lookup is unavailable, and makes interrupted reuse resumable without replacing earlier evidence. No model is started to
 recover exact historical fragments.
+
+### Hosted synthetic Ollama template evidence (no model execution)
+
+This regression checks the actual existing two-message summary request shape
+with an in-memory fake transport, using only a synthetic source sentence.
+The official public Qwen3 1.7B Ollama template blob is fetched by its immutable
+SHA-256 (1723 bytes), matching the selected installed template; the official
+Qwen tokenizer configuration is separately pinned by revision and SHA-256.
+The workflow uses the same Go1.26.11 standard template engine as the existing
+Ollama v0.40.21 executable. For the narrowly tested system/user, no-tools
+case, it reproduces the input mapping described by the version-pinned
+[Ollama template dispatch](https://github.com/ollama/ollama/blob/v0.40.21/server/prompt.go)
+and [message collation](https://github.com/ollama/ollama/blob/v0.40.21/template/template.go).
+Fixed independently calculated request/prompts hashes, UTF-8 byte lengths,
+explicit `think:false`, `/no_think` and assistant-prefix bytes are checked
+against the actual standard-library execution. A thinking-true negative must
+differ. Public BOS and special-token configuration is checked as metadata,
+not as a measured token count. Only two official tiny metadata files and
+synthetic messages are used; the regression never fetches model weights,
+starts a model/tokenizer/server, transmits private notes or publishes output.
+There is no runtime change or memory/context-size claim. Any future actual
+native tokenization, model quality, resource and full-input fit validation
+remains separate.
