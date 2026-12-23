@@ -86,3 +86,19 @@ inference attempts; an exact fallback may require more than one. Earlier
 verified fragments stay private until full exact-source coverage validates.
 Runtime-only guards preserve the previous exact source/chunk/evidence recipe.
 No change to model pin, context size, prompts, or the independent publisher.
+
+
+### Query-scoped reader publication lock
+
+The previous reader acquired the same shared flock for its entire MCP session,
+so an idle reader made every exclusive raw sync fail until that connection closed.
+Stage the exact already guarded wrapper with `python -I -B reader_scope.py
+BOUND_READER EXPECTED_SHA OUTPUT --scope-bound-query-lock`. The exact byte/hash
+and dispatch anchors must match. The update gives each permitted tool call its
+own shared lock covering the source/receipt guard, native retrieval, filtering
+and response flush. Idle connections keep no lock, and an active writer causes
+bounded retry then a content-free retry error. The writer keeps the same
+exclusive lock and neither registration nor scope changes. This does not modify
+the installed wrapper. Existing old reader sessions must end normally before
+claiming sync is restored; test a fresh normal connection and both raw and
+summary guards against the same canonical source. Never delete the lock file.

@@ -135,16 +135,85 @@ def bind_stock_reader(data, base_sha, release):
     return output.encode()
 
 
+# Exact deployed launcher anchors. No authority, mirror path, release path,
+# native command, allowed operations or freshness guard is altered.
+LIFETIME_LOCK = """lock=(here/(repo.name+'.lock')).open('a')
+for retry in range(30):
+    try:
+        fcntl.flock(lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        time.sleep(0.1)
+else:
+    raise RuntimeError('OpenWiki index is refreshing')
+assert (repo/'openwiki/quickstart.md').is_file()
+"""
+QUERY_RESPONSE = """            try:
+                response={'jsonrpc':'2.0','id':q['id'],
+                          'result':reader_guard(params['name'],args,native_call,summary_current)}
+            except Exception:
+                response={'jsonrpc':'2.0','id':q['id'],'error':{
+                    'code':-32603,'message':'Cannot establish current OpenWiki content for this request'}}
+            send(sys.stdout,response)
+            continue"""
+QUERY_LOCK = """            with (here/(repo.name+'.lock')).open('a') as query_lock:
+                for retry in range(30):
+                    try:
+                        fcntl.flock(query_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(0.1)
+                else:
+                    send(sys.stdout,{'jsonrpc':'2.0','id':q['id'],'error':{
+                        'code':-32001,'message':'OpenWiki index is refreshing; retry the request'}})
+                    continue
+                try:
+                    assert (repo/'openwiki/quickstart.md').is_file()
+                    response={'jsonrpc':'2.0','id':q['id'],
+                              'result':reader_guard(params['name'],args,native_call,summary_current)}
+                except Exception:
+                    response={'jsonrpc':'2.0','id':q['id'],'error':{
+                        'code':-32603,'message':'Cannot establish current OpenWiki content for this request'}}
+                send(sys.stdout,response)
+            continue"""
+
+
+def scope_bound_reader_lock(data, base_sha):
+    """Stage only a hash-pinned already guarded native MCP wrapper.
+
+    Never install here. A per-request shared flock spans current-source checks,
+    native retrieval, filtering and sending the guarded result. Its descriptor
+    closes on every path, even an exception or failed stdout write. Writer
+    ownership continues to use the same existing lock file and exclusive flock.
+    """
+    if sha256(data).hexdigest()!=base_sha:
+        raise ValueError('OPENWIKI_SUMMARY_READER_HASH')
+    source=data.decode('utf-8')
+    if (source.count(LIFETIME_LOCK)!=1 or source.count(QUERY_RESPONSE)!=1
+            or QUERY_LOCK in source or source.count('fcntl.flock(')!=1):
+        raise ValueError('OPENWIKI_QUERY_LOCK_STOCK_MISMATCH')
+    output=source.replace(LIFETIME_LOCK,'',1).replace(QUERY_RESPONSE,QUERY_LOCK,1)
+    compile(output,'openwiki-query-scoped-reader','exec')
+    return output.encode()
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("reader",type=Path)
     p.add_argument("base_sha")
     p.add_argument("output",type=Path)
-    p.add_argument("--bind-stock-release",type=Path)
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--bind-stock-release",type=Path)
+    mode.add_argument("--scope-bound-query-lock",action="store_true")
     a=p.parse_args()
     old=a.reader.read_bytes()
     if sha256(old).hexdigest()!=a.base_sha:raise ValueError("OPENWIKI_SUMMARY_READER_HASH")
-    new=bind_stock_reader(old,a.base_sha,a.bind_stock_release) if a.bind_stock_release else adjust(old)
+    if a.scope_bound_query_lock:
+        new=scope_bound_reader_lock(old,a.base_sha)
+    elif a.bind_stock_release:
+        new=bind_stock_reader(old,a.base_sha,a.bind_stock_release)
+    else:
+        new=adjust(old)
     compile(new,str(a.reader),"exec")
     with a.output.open("xb") as f:f.write(new)
     print(sha256(new).hexdigest())
