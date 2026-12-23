@@ -186,6 +186,46 @@ with tempfile.TemporaryDirectory() as temp:
         finally:
             running.terminate()
             running.wait(timeout=12)
+    # Exact guarded launcher transform, real native MCP and actual raw writer
+    # on the same synthetic repository. No private stock bytes in hosted CI.
+    from test_query_lock import STOCK_LOCKED
+    stock=STOCK_LOCKED.replace(b"repo=here/'mirror'",b"repo=here/'obsidian-mirror-wiki'")
+    stock=stock.replace(b"[sys.executable,str(here/'native.py')]",repr([node,str(gl['CLI']),'mcp','--host','local-reader']).encode())
+    stock=stock.replace(b"stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)",b"cwd=repo,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)")
+    stock=stock.replace(b"        send(sys.stdout,json.loads(child.stdout.readline()))",b"        if 'id' in q:send(sys.stdout,json.loads(child.stdout.readline()))")
+    bound=scope['bind_stock_reader'](stock,sha256(stock).hexdigest(),code)
+    updated=scope['scope_bound_reader_lock'](bound,sha256(bound).hexdigest())
+    actual=live/'query-scoped-reader.py'
+    latest='Synthetic fixture: the apple is brilliant violet.'
+    for wrapper,want_lock in [(bound,True),(updated,False)]:
+        actual.write_bytes(wrapper)
+        running=subprocess.Popen([python,'-I','-B',str(actual)],env=os.environ,
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
+        try:
+            pub['send'](running,'initialize',{'protocolVersion':'2024-11-05','capabilities':{},
+                 'clientInfo':{'name':'query-lock-native-fixture','version':'1'}})
+            pub['send'](running,'notifications/initialized',{},False)
+            def route(term):
+                return pub['send'](running,'tools/call',{'name':'openwiki_search','arguments':{'query':term,'limit':20}})
+            assert rawfile.name in json.dumps(route(new))
+            f.write_text('# Example\n\n'+latest+'\n')
+            changed=run(code/'raw_sync.py',not want_lock)
+            if want_lock:
+                assert 'BlockingIOError' in changed.stderr,changed.stderr
+                assert latest not in rawfile.read_text()
+            else:
+                assert 'OPENWIKI_OBSIDIAN_SYNC_PASS' in changed.stdout and latest in rawfile.read_text()
+                result=route(latest)
+                assert rawfile.name in json.dumps(result) and latest in json.dumps(result)
+                assert page.name not in json.dumps(result), 'previous summary was stale after raw sync'
+                assert json.loads(result['content'][0]['text'])==result['structuredContent']
+        finally:
+            running.stdin.close();running.wait(timeout=12);running.stdout.close()
+        if want_lock:f.write_text('# Example\n\n'+new+'\n')
+    # Restore synthetic source for pre-existing conflict checks.
+    f.write_text('# Example\n\n'+new+'\n')
+    assert 'OPENWIKI_OBSIDIAN_SYNC_PASS' in run(code/'raw_sync.py').stdout
+    print('OPENWIKI_NATIVE_IDLE_READER_RAW_SYNC_RED_GREEN_PASS')
     def immutable_publication():
         watched=[*sorted((mirror/"sources").glob("*")),
                  *sorted((mirror/"openwiki").glob("*.md")),
