@@ -14,6 +14,10 @@ import sys
 CODE = Path(__file__).resolve().parent
 SETTING = run_path(str(CODE / "settings.py"))["current"](CODE)
 claim_plan = run_path(str(CODE / "claim_plan.py"))["claim_plan_args"]
+_EXTRACTIVE=run_path(str(CODE / "extractive.py"))
+validate_extractive_record=_EXTRACTIVE["validate_extractive_record"]
+render_extractive=_EXTRACTIVE["render_extractive"]
+EXTRACTIVE_PRODUCER=_EXTRACTIVE["PRODUCER"]
 SOURCE = SETTING["source"]
 LIVE = SETTING["serving"]
 REPO = LIVE / "obsidian-mirror-wiki"
@@ -60,20 +64,30 @@ def canonical_ready(entries):
     for slug,item in entries.items():
         if not SLUG.fullmatch(slug) or item["source"]!=f"sources/{slug}.md":raise ValueError
         p=HERE/"ready"/(slug+".json")
-        if not p.is_file():continue
-        x=json.loads(p.read_bytes())
-        if x.get("source_sha")!=item.get("sha256"):continue
+        # Old current model records retain exactly the existing proof and
+        # priority. A stale model record remains on disk, never served.
+        x=json.loads(p.read_bytes()) if p.is_file() else None
+        model_current=x is not None and x.get("source_sha")==item.get("sha256")
+        if not model_current:
+            p=HERE/"ready-extractive"/(slug+".json")
+            if p.is_symlink() or p.parent.is_symlink():raise ValueError
+            if not p.is_file():continue
+            x=json.loads(p.read_bytes())
+            if x.get("source_sha")!=item.get("sha256"):continue
         src=SOURCE/item["path"]
         if not src.resolve().is_relative_to(SOURCE) or src.is_symlink():raise ValueError
         source=src.read_bytes()
         if h(source)!=item["sha256"] or source!=(REPO/item["source"]).read_bytes():continue
-        if x["title"]!=item["title"] or x["slug"]!=slug or x["model"]!="qwen3:1.7b":raise ValueError
-        if not x["items"] or any(y["evidence"] not in source.decode() for y in x["items"]):raise ValueError
+        if model_current:
+            if x["title"]!=item["title"] or x["slug"]!=slug or x["model"]!="qwen3:1.7b" or x.get("producer")==EXTRACTIVE_PRODUCER:raise ValueError
+            if not x["items"] or any(y["evidence"] not in source.decode() for y in x["items"]):raise ValueError
+        elif not validate_extractive_record(x,slug,item,source.decode("utf-8")):raise ValueError
         out[slug]=x
     return out
 
 
 def render(slug,x):
+    if x.get("producer")==EXTRACTIVE_PRODUCER:return render_extractive(slug,x)
     heading=f"# {x['title']}｜摘要"
     facts="\n".join("- "+re.sub(r"[\r\n<>]"," ",y["summary"]) for y in x["items"])
     return (f"{heading}\n\n本機模型摘要，原文為準；[閱讀 Obsidian 原文鏡像]({slug}.md)。\n\n"
@@ -111,7 +125,9 @@ def publish(*, preserve_existing=False):
     # the primary mirror rendered a source change on an earlier wake.
     for slug,x in ready.items():
         f=snapshots/(slug+".json")
-        raw=(dump({"sourceSha":x["source_sha"],"model":x["model"],"pageSha":h(render(slug,x))})+"\n").encode()
+        marker={"sourceSha":x["source_sha"],"model":x["model"],"pageSha":h(render(slug,x))}
+        if x.get("producer")==EXTRACTIVE_PRODUCER:marker["producer"]=EXTRACTIVE_PRODUCER
+        raw=(dump(marker)+"\n").encode()
         if not f.exists() or f.read_bytes()!=raw:f.write_bytes(raw)
     if not preserve_existing:
         for f in snapshots.glob("*.json"):
@@ -161,7 +177,7 @@ def publish(*, preserve_existing=False):
             if m is None or m[1] not in changed:raise ValueError("OPENWIKI_SUMMARY_SCOPE")
             slug=m[1]; x=changed[slug]; page=pages/name; tmp=page.with_suffix(".pending")
             tmp.write_bytes(render(slug,x)); os.replace(tmp,page)
-            claim={"statement":x["title"]+"的模型摘要，來源與原文雜湊已核對。",
+            claim={"statement":x["title"]+("的來源摘錄索引（非模型生成），完整來源與原文雜湊已核對。" if x.get("producer")==EXTRACTIVE_PRODUCER else "的模型摘要，來源與原文雜湊已核對。"),
                    "evidence":[{"resource":"repo://"+entries[slug]["source"]}]}
             if job.get("existingClaimCount",0):
                 old=c(p,"inspect_page_claims",runId=rid,jobId=job["id"])

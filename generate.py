@@ -34,6 +34,9 @@ LOCAL = build_opener(ProxyHandler({}))
 # invalidate that already checked prefix. Change this only with recipe changes.
 FRAGMENT_RECIPE_SOURCE="f322d96e26729937f8ae4e835ae5221f2e7fde764bea40c75bf6008f002e0e46"
 ACTIVE_GATE=None
+_EXTRACTIVE=run_path(str(CODE / "extractive.py"))
+extractive_record=_EXTRACTIVE["extractive_record"]
+validate_extractive_record=_EXTRACTIVE["validate_extractive_record"]
 
 
 class LocalSessionPaused(RuntimeError):
@@ -549,7 +552,49 @@ def verified_fragment_items(items, chunk):
     ))
 
 
-def collect_verified_fragments(directory, slug, item, text, trace, max_new=None, *, compute=None):
+def historical_source_for(item, source_sha):
+    """Recover only the exact prior same-note immutable local source."""
+    if (not re.fullmatch(r"[a-f0-9]{64}",source_sha)
+            or not re.fullmatch(r"sources/[a-f0-9]{16}\.md",item["source"])):
+        return None
+    try:
+        deadline=time.monotonic()+3
+        commits=subprocess.check_output(["git","-C",str(REPO),"log","-40","--format=%H","--",item["source"]],
+                                        stderr=subprocess.DEVNULL,timeout=3,text=True).splitlines()
+        for commit in commits:
+            if not re.fullmatch(r"[a-f0-9]{40}",commit):return None
+            remaining=deadline-time.monotonic()
+            if remaining<=0:return None
+            result=subprocess.run(["git","-C",str(REPO),"show",commit+":"+item["source"]],
+                                  stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=remaining,check=False)
+            if result.returncode==0 and h(result.stdout)==source_sha:return result.stdout.decode("utf-8")
+    except (OSError,subprocess.SubprocessError,UnicodeError):return None
+    return None
+
+
+def prior_fragment_matches(saved,key,chunks,history_lookup):
+    """Only explicit old fragment records, exact old/current full bytes.
+    Ordinary prior ready summaries do not establish per-fragment coverage.
+    """
+    if (history_lookup is None or type(saved)is not dict or
+            any(saved.get(k)!=key[k] for k in ("recipe","slug","source_path"))
+            or saved.get("source_sha")==key["source_sha"]
+            or not re.fullmatch(r"[a-f0-9]{64}",str(saved.get("source_sha")))):
+        return {}
+    old=history_lookup(saved["source_sha"])
+    if type(old)is not str or h(old.encode())!=saved["source_sha"]:return {}
+    previous=list(batches(old));records=saved.get("fragments")
+    if type(records)is not list or len(records)>len(previous):return {}
+    result={};cur_hash=[h(c.encode()) for c in chunks];old_hash=[h(c.encode()) for c in previous]
+    for record,chunk,digest in zip(records,previous,old_hash):
+        if type(record)is not dict or record.get("hash")!=digest or not verified_fragment_items(record.get("items"),chunk):break
+        if cur_hash.count(digest)==old_hash.count(digest)==1:
+            index=cur_hash.index(digest)
+            if chunks[index]==chunk:result[index]=dict(hash=digest,items=record["items"],reused_from_source=saved["source_sha"])
+    return result
+
+
+def collect_verified_fragments(directory, slug, item, text, trace, max_new=None, *, compute=None, history_lookup=None):
     """Store an exact contiguous prefix privately; return nothing until complete."""
     if not re.fullmatch(r"[0-9a-f]{16}", slug) or h(text.encode()) != item["sha256"]:
         raise ValueError("OPENWIKI_SUMMARY_SOURCE_CHANGED")
@@ -565,6 +610,23 @@ def collect_verified_fragments(directory, slug, item, text, trace, max_new=None,
         saved = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
         saved = {}
+    # A distinct revision checkpoint preserves the prior explicit receipt
+    # rather than overwriting it when a changed note is interrupted.
+    historic=prior_fragment_matches(saved,key,chunks,history_lookup)
+    if history_lookup is not None:
+        revision=directory/"revisions"/slug
+        if revision.parent.is_symlink() or revision.is_symlink():raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+        revised=revision/(item["sha256"]+".json")
+        if revised.is_symlink() or revised.with_suffix(".pending").is_symlink():raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+        prior_distinct=(type(saved)is dict and saved.get("slug")==slug
+                        and saved.get("source_path")==item["path"]
+                        and re.fullmatch(r"[a-f0-9]{64}",str(saved.get("source_sha")))
+                        and saved.get("source_sha")!=item["sha256"])
+        if prior_distinct or historic or revised.is_file():
+            revision.mkdir(mode=0o700,parents=True,exist_ok=True)
+            path=revised
+            try:saved=json.loads(path.read_bytes())
+            except (FileNotFoundError,ValueError):saved={}
     prefix = []
     if isinstance(saved, dict) and all(saved.get(k) == v for k, v in key.items()):
         records = saved.get("fragments")
@@ -575,18 +637,60 @@ def collect_verified_fragments(directory, slug, item, text, trace, max_new=None,
                     break
                 prefix.append(record)
     trace["fragments_reused"] = trace.get("fragments_reused", 0) + len(prefix)
-    remaining = chunks[len(prefix):]
     compute = summarize_chunk if compute is None else compute
-    for chunk in remaining[:max_new]:
-        found = compute(chunk, trace)
-        if not verified_fragment_items(found, chunk):
-            raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
-        prefix.append(dict(hash=h(chunk.encode()), items=found))
-        write_json(path, dict(key, fragments=prefix))
-        trace["fragments_checked"] = trace.get("fragments_checked", 0) + 1
+    computed=0
+    for index in range(len(prefix),len(chunks)):
+        chunk=chunks[index]
+        if index in historic:
+            prefix.append(historic[index]);trace["historical_fragments_reused"]=trace.get("historical_fragments_reused",0)+1
+        else:
+            if max_new is not None and computed>=max_new:break
+            found=compute(chunk,trace)
+            if not verified_fragment_items(found,chunk):raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
+            prefix.append(dict(hash=h(chunk.encode()),items=found));computed+=1
+            trace["fragments_checked"]=trace.get("fragments_checked",0)+1
+        write_json(path,dict(key,fragments=prefix))
     if len(prefix) != len(chunks):
         return None
     return [fact for fragment in prefix for fact in fragment["items"]]
+
+
+def generate_source_extractive(max_notes):
+    """Separate ready leaves; never rewrite retained local-model receipts."""
+    counters={"sources":0,"pending_before":0,"updated":0,"calls":0,"producer":"source-extractive-v1"}
+    with (HERE/"generate.lock").open("a") as scope:
+        fcntl.flock(scope,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with (LIVE/(REPO.name+".lock")).open("a") as source_lock:
+            fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            index=REPO/"sources/index.json"; index_raw=index.read_bytes()
+            entries=json.loads(index_raw);counters["sources"]=len(entries)
+            target=HERE/"ready-extractive"
+            if target.is_symlink():raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+            target.mkdir(mode=0o700,exist_ok=True)
+            for slug,item in entries.items():
+                raw=safe_source(slug,item);text=raw.decode("utf-8")
+                # A current verified existing model has priority. Never
+                # replace stale or current historical model evidence.
+                model_path=HERE/"ready"/(slug+".json")
+                if not model_path.is_symlink() and valid_cache(model_path,item,text):continue
+                path=target/(slug+".json")
+                if path.is_symlink() or path.with_suffix(".pending").is_symlink():raise ValueError("OPENWIKI_SUMMARY_SOURCE_PATH")
+                if path.exists():
+                    try:old=json.loads(path.read_bytes())
+                    except ValueError:old=None
+                    if validate_extractive_record(old,slug,item,text):continue
+                counters["pending_before"]+=1
+                if counters["updated"]>=max_notes:continue
+                record=extractive_record(slug,item,text)
+                if (not validate_extractive_record(record,slug,item,text)
+                        or index.read_bytes()!=index_raw or safe_source(slug,item)!=raw):
+                    raise ValueError("OPENWIKI_SUMMARY_STALE")
+                write_json(path,record)
+                if not validate_extractive_record(json.loads(path.read_bytes()),slug,item,text):raise ValueError("OPENWIKI_SUMMARY_STALE")
+                counters["updated"]+=1
+        counters["pending_after"]=counters["pending_before"]-counters["updated"]
+        write_json(HERE/"extractive-generation-status.json",counters)
+    return counters
 
 
 def main():
@@ -598,7 +702,12 @@ def main():
     ap.add_argument("--guard-local-session",action="store_true",
                     help="Guard a bounded private macOS session; requires explicit chunk cap.")
     ap.add_argument("--max-session-seconds",type=int,choices=range(15,301),default=120)
+    ap.add_argument("--source-extractive",action="store_true",help="Local source index only; no model request or model receipt overwrite.")
     args=ap.parse_args()
+    if args.source_extractive:
+        if args.guard_local_session or args.max_new_chunks is not None:ap.error("source extractive mode does not use model options")
+        print(json.dumps(generate_source_extractive(args.max_notes)),flush=True)
+        return
     if args.guard_local_session and args.max_new_chunks is None:
         ap.error("--guard-local-session requires an explicit --max-new-chunks")
     gate=LocalSessionGuard(seconds=args.max_session_seconds) if args.guard_local_session else None
@@ -668,7 +777,8 @@ def main():
                 for slug,item,raw,dest in targets:
                     try:
                         facts=collect_verified_fragments(partial,slug,item,raw.decode("utf-8"),
-                                                         trace,args.max_new_chunks,compute=compute_missing)
+                                                         trace,args.max_new_chunks,compute=compute_missing,
+                                                         history_lookup=lambda old:historical_source_for(item,old))
                         if facts is None:
                             continue
                         if not facts: raise ValueError("OPENWIKI_SUMMARY_EMPTY")
