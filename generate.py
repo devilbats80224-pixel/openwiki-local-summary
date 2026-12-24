@@ -2,6 +2,7 @@
 import argparse
 import errno
 from contextlib import ExitStack, contextmanager
+from datetime import date
 import fcntl
 from hashlib import sha256
 import json
@@ -203,6 +204,124 @@ def append_action_references(facts, text):
     return facts
 
 
+def dated_status_anchors(text):
+    """Retain the latest explicitly dated, labelled source-status section.
+
+    This is an extractive supplement, not a new model claim. Ambiguous
+    equally dated headings, unsafe or incomplete labelled groups and fenced
+    examples are not interpreted as current facts.
+    """
+    lines = text.splitlines()
+    visible = []
+    fence = None
+    for line in lines:
+        token = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
+        if fence is not None:
+            visible.append(None)
+            if token and token[1][0] == fence[0] and len(token[1]) >= len(fence) and not token[2].strip():
+                fence = None
+        elif token:
+            visible.append(None)
+            fence = token[1]
+        else:
+            visible.append(line)
+
+    headings = []
+    dated = []
+    heading_re = re.compile(r"^ {0,3}#{1,6}[ \t]+(\S.*)$")
+    date_re = re.compile(r"^(20[0-9]{2})[-/]([0-9]{1,2})[-/]([0-9]{1,2})(?=[ \t｜|：:–—]|$)")
+    label_re = re.compile(r"^ {0,3}[-*][ \t]+\*\*([^*]{1,80})\*\*[：:]?[ \t]*")
+    for pos, line in enumerate(visible):
+        if line is None:
+            continue
+        match = heading_re.match(line)
+        if not match:
+            continue
+        headings.append(pos)
+        marker = date_re.match(match[1])
+        if marker:
+            try:
+                dated.append((date(*(int(x) for x in marker.groups())), pos, match[1]))
+            except ValueError:
+                continue
+    if not dated:
+        return []
+    latest = max(x[0] for x in dated)
+    current = [x for x in dated if x[0] == latest]
+    if len(current) != 1:
+        return []
+    _, start, title = current[0]
+    end = next((x for x in headings if x > start), len(lines))
+    # Only a compact, contiguous labelled status group; do not turn every
+    # dated prose section or arbitrary Markdown list into a current claim.
+    group = []
+    for pos in range(start + 1, end):
+        line = visible[pos]
+        if line is None:
+            return []
+        if not line.strip():
+            continue
+        match = label_re.match(line)
+        if not match or not re.search(r"[^\W_]", line[match.end():]):
+            return []
+        group.append((line, match[1]))
+    if not 2 <= len(group) <= 8 or not any(
+            re.search(r"狀態|症狀|原因|處理|驗證|結果|復原|修正|保留|回退", label)
+            for _, label in group):
+        return []
+
+    def clean(value):
+        return re.sub(r"\[([^\]\r\n]+)\]\(https?://[^)\s]+\)", r"\1", value).replace("**", "").strip()
+
+    def bounded(summary, evidence):
+        return (4 <= len(summary) <= 145 and 4 <= len(evidence) <= 1024
+                and not SECRET.search(evidence) and not SECRET.search(summary)
+                and not re.search(r"https?://|[\r\n<>]", summary))
+
+    def bullet_facts(line, label):
+        # Evidence contains the full original line so that qualifiers remain
+        # available. Never truncate a sentence or keep only a safe subset.
+        match = label_re.match(line)
+        if (not match or not re.search(r"[^\W_]", line[match.end():])
+                or SECRET.search(line) or len(line) > 1024):
+            return None
+        sentences = [x.strip() for x in re.split(r"(?<=[。！？])", line) if x.strip()]
+        facts=[]
+        if not 1 <= len(sentences) <= 12:
+            return None
+        for i, sentence in enumerate(sentences):
+            summary=clean(sentence)
+            if i:
+                summary=clean(label).rstrip("：:")+"："+summary
+            if not bounded(summary,line):
+                return None
+            facts.append(dict(summary=summary,evidence=line))
+        return facts
+
+    heading = clean(title)
+    if not bounded(heading,lines[start]):
+        return []
+    protected = [dict(summary=heading,evidence=lines[start])]
+    for line,label in group:
+        facts=bullet_facts(line,label)
+        if facts is None:
+            return []
+        protected.extend(facts)
+    # A directly adjacent explicitly marked recovery/current-status bullet
+    # may qualify this change. It retains its original position and wording;
+    # it is not relabelled as belonging to the date heading.
+    prior=start-1
+    while prior >= 0 and visible[prior] is not None and not visible[prior].strip():
+        prior-=1
+    if prior >= 0 and visible[prior] is not None:
+        match=label_re.match(visible[prior])
+        if match and re.search(r"復原|回退|現行狀態|保留",match[1]):
+            facts=bullet_facts(visible[prior],match[1])
+            if facts is not None:
+                protected=facts+protected
+    return protected
+
+
 def append_source_anchors(facts, text):
     """Preserve source-marked current facts without inferring new state."""
     protected=[]
@@ -229,6 +348,8 @@ def append_source_anchors(facts, text):
                     and not SECRET.search(exact) and not re.search(r"https?://|[<>]",summary)):
                 entry=dict(summary=summary,evidence=exact)
                 if entry not in protected:protected.append(entry)
+    for entry in dated_status_anchors(text):
+        if entry not in protected:protected.append(entry)
     anchored=protected+[x for x in facts if x not in protected]
     return append_action_references(anchored,text)
 
