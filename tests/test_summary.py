@@ -118,6 +118,89 @@ class TestLocalPipeline(unittest.TestCase):
         path.write_text(json.dumps(dict(body,items=facts)))
         self.assertTrue(self.gen["valid_cache"](path,note,raw))
 
+    def test_latest_dated_status_bullets_repair_same_sha_without_model(self):
+        raw = ("### 2025-01-01 Earlier test\n"
+               "- **舊狀態：** 保留早期紀錄，不是最新狀態。\n\n"
+               "- **復原注意：** 原本每 30 秒執行一次。\n\n"
+               "### 2025-03-02 Latest test\n"
+               "- **症狀與原因：** 舊程序每 30 秒啟動一次。新程序每 90 秒執行。\n"
+               "- **處理：** 已停用舊程序，但保留原始設定。\n"
+               "- **驗證：** 已核對 7 個來源，未重建原始資料。\n"
+               "\n### 2025-02-03 Later in file but older\n"
+               "- **狀態：** 不可將此段當成最新。\n"
+               "\n```md\n### 2029-01-01 Fake heading\n"
+               "- **處理：** 不可將範例當現況。\n```\n")
+        note=dict(self.note,sha256=hashlib.sha256(raw.encode()).hexdigest())
+        path=self.state/"ready"/(self.slug+".json")
+        prior=dict(version=1,slug=self.slug,title=note["title"],model="qwen3:1.7b",
+                   source_sha=note["sha256"],items=[dict(summary="保留早期紀錄。",evidence="保留早期紀錄")])
+        path.write_text(json.dumps(prior))
+        self.assertFalse(self.gen["valid_cache"](path,note,raw),"LATEST_DATED_STATUS_NOT_COVERED")
+        upgraded=self.gen["checked_cache_upgrade"](path,self.slug,note,raw)
+        self.assertIsNotNone(upgraded)
+        facts=upgraded["items"]
+        summary="\n".join(x["summary"] for x in facts)
+        for term in ("2025-03-02","30 秒","90 秒","停用","7 個來源","復原注意"):
+            self.assertIn(term,summary)
+        for term in ("2025-02-03","2029-01-01","將範例當現況"):
+            self.assertNotIn(term,summary)
+        self.assertIn(prior["items"][0],facts)
+        self.assertTrue(all(x["evidence"] in raw for x in facts))
+        self.assertEqual(facts,self.gen["append_source_anchors"](facts,raw))
+        path.write_text(json.dumps(upgraded))
+        self.assertTrue(self.gen["valid_cache"](path,note,raw))
+
+    def test_dated_status_rejects_ambiguous_or_incomplete_groups(self):
+        one=("### 2025-03-02 Status\n"
+             "- **處理：** 舊程序已停用。\n"
+             "- **驗證：** 保留原始資料。\n")
+        self.assertTrue(self.gen["dated_status_anchors"](one))
+        for text in (
+            one + one,
+            one + "Unlabelled prose cannot be inferred as status.\n",
+            one + "```md\n- **狀態：** 範例而非現況。\n```\n",
+            one.replace("2025-03-02","2025-02-30"),
+            one.replace("- **驗證：** 保留原始資料。\n",""),
+            one.replace("處理：","欄位甲").replace("驗證：","欄位乙"),
+            one.replace("保留原始資料。","測試值 " + "x"*146+"。"),
+            one.replace("保留原始資料。","測試 " + ("sk-"+"x"*24)+"。"),
+        ):
+            with self.subTest(length=len(text)):
+                self.assertEqual(self.gen["dated_status_anchors"](text),[])
+
+    def test_dated_status_requires_real_content_and_date_delimiter(self):
+        valid=("### 2025-03-02｜合成狀態\n"
+               "- **處理：** 已切換舊程序。\n"
+               "- **驗證：** 已讀回 7 個來源。\n")
+        self.assertTrue(self.gen["dated_status_anchors"](valid))
+        self.assertEqual(self.gen["dated_status_anchors"](
+            "### 2025-03-02 Status\n- **處理：**\n- **驗證：**\n"),[])
+        self.assertEqual(self.gen["dated_status_anchors"](
+            valid.replace("已讀回 7 個來源。","")),[])
+        self.assertEqual(self.gen["dated_status_anchors"](
+            valid.replace("已讀回 7 個來源。","。")),[])
+        self.assertEqual(self.gen["dated_status_anchors"](
+            valid.replace("2025-03-02｜","2025-03-02-123 ")),[])
+        self.assertTrue(self.gen["dated_status_anchors"](
+            valid.replace("2025-03-02｜","2025-03-02–")))
+
+    def test_dated_status_keeps_exact_literal_whole_line_and_never_guesses_adjacent(self):
+        raw=("### 2025-01-01 Old\n"
+             "- **未確認：** 不應擅自解讀。\n\n"
+             "### 2025-03-02 New\n"
+             "- **處理：** 設定 [公開指引](https://example.com/manual)；未刪除來源。仍保留原值。\n"
+             "- **驗證：** 讀回 7 個來源，沒有新寫入。\n")
+        facts=self.gen["dated_status_anchors"](raw)
+        self.assertTrue(facts)
+        self.assertTrue(all(x["evidence"] in raw for x in facts))
+        joined="\n".join(x["summary"] for x in facts)
+        self.assertNotIn("不應擅自解讀",joined)
+        self.assertNotIn("https://",joined)
+        self.assertIn("未刪除來源",joined)
+        self.assertIn("仍保留原值",joined)
+        self.assertIn("沒有新寫入",joined)
+        self.assertEqual(self.gen["append_source_anchors"](facts,raw),facts)
+
     def test_verified_cache_anchors_do_not_call_local_model_again(self):
         raw = ("**現行狀態｜2026-12-06 04:01 台北核對**：純模擬已驗。"
                "14／14 都送原策略。\nGitHub Actions 9876543210")
