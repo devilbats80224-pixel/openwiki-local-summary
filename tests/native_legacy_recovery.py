@@ -227,39 +227,46 @@ with tempfile.TemporaryDirectory() as temp:
     assert 'OPENWIKI_OBSIDIAN_SYNC_PASS' in run(code/'raw_sync.py').stdout
     print('OPENWIKI_NATIVE_IDLE_READER_RAW_SYNC_RED_GREEN_PASS')
 
-    # Same installed-package publishing and reader route, new producer.
-    # Old model summary and its receipt remain byte-identical.
+    # Same native package and actual bound reader, separate explicit source
+    # index producer. Both old model pages, markers and the entire model
+    # receipt remain byte-identical, including the stale sibling.
     ex=state/"ready-extractive";ex.mkdir()
     entries_now=json.loads((mirror/"sources/index.json").read_bytes())
     helper=runpy.run_path(str(code/"extractive.py"))
     indexed=helper["extractive_record"](second_slug,entries_now[second_slug],second.read_text())
     (ex/f"{second_slug}.json").write_text(json.dumps(indexed))
-    model_before=page.read_bytes()
-    model_receipt=json.loads(receipt_path.read_bytes())[slug]
-    stale_model=(ready/f"{second_slug}.json").read_bytes()
-    report=json.loads(run(code/"publish.py",True,"--preserve-existing").stdout)
+    model_files=[page,second_page,mirror/"summary_inputs"/f"{slug}.json",sibling_marker,
+                 ready/f"{slug}.json",ready/f"{second_slug}.json",receipt_path]
+    preserved={p:sha256(p.read_bytes()).hexdigest() for p in model_files}
+    report=json.loads(run(code/"publish.py",True,"--source-extractive","--preserve-existing").stdout)
     assert report["written"]==1 and report["removed"]==0
-    assert page.read_bytes()==model_before and json.loads(receipt_path.read_bytes())[slug]==model_receipt
-    assert (ready/f"{second_slug}.json").read_bytes()==stale_model
-    assert "非模型生成" in second_page.read_text() and "Synthetic sibling revised fact" in second_page.read_text()
-    assert "qwen3" not in second_page.read_text()
-    assert json.loads(sibling_marker.read_bytes())["producer"]=="source-extractive-v1"
-    assert json.loads(run(code/"publish.py",True,"--preserve-existing").stdout)["written"]==0
-    assert f"openwiki/{second_page.name}" in pub["current_summary_pages"]()
+    assert {p:sha256(p.read_bytes()).hexdigest() for p in model_files}==preserved
+    extract_page=mirror/"openwiki"/f"source-extract-{second_slug}.md"
+    extract_marker=mirror/"source_extract_inputs"/f"{second_slug}.json"
+    extract_receipt=mirror/".git/openwiki-source-extract-receipt.json"
+    assert "非模型生成" in extract_page.read_text() and "Synthetic sibling revised fact" in extract_page.read_text()
+    assert "qwen3" not in extract_page.read_text()
+    assert json.loads(extract_marker.read_bytes())["producer"]=="source-extractive-v1"
+    assert second_slug in json.loads(extract_receipt.read_bytes())
+    assert json.loads(run(code/"publish.py",True,"--source-extractive","--preserve-existing").stdout)["written"]==0
+    assert f"openwiki/{extract_page.name}" in pub["current_summary_pages"]()
+    assert f"openwiki/{second_page.name}" not in pub["current_summary_pages"]()
     actual.write_bytes(updated)
     running=subprocess.Popen([python,"-I","-B",str(actual)],env=os.environ,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
     try:
-        pub["send"](running,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"extractive-native-fixture","version":"1"}})
+        pub["send"](running,"initialize",{"protocolVersion":"2024-11-05","capabilities":{},
+          "clientInfo":{"name":"extractive-native-fixture","version":"1"}})
         pub["send"](running,"notifications/initialized",{},False)
-        args={"page":f"openwiki/{second_page.name}","sections":["來源"]}
+        args={"page":f"openwiki/{extract_page.name}","sections":["來源"]}
         def exact_reader():return pub["send"](running,"tools/call",{"name":"openwiki_read","arguments":args})
         assert "source-extractive-v1" in json.dumps(exact_reader(),ensure_ascii=False)
         second.write_text("# Second\n\nSynthetic sibling newer source.\n")
         assert "OPENWIKI_OBSIDIAN_SYNC_PASS" in run(code/"raw_sync.py").stdout
         assert exact_reader()["structuredContent"]=={"status":"withheld_stale_summary"}
+        assert {p:sha256(p.read_bytes()).hexdigest() for p in model_files}==preserved
     finally:
         running.stdin.close();running.wait(timeout=12);running.stdout.close()
-    print("OPENWIKI_NATIVE_EXTRACTIVE_AND_MODEL_CURRENT_RECEIPTS_PASS")
+    print("OPENWIKI_NATIVE_SEPARATE_EXTRACTIVE_AND_MODEL_CURRENT_RECEIPTS_PASS")
     def immutable_publication():
         watched=[*sorted((mirror/"sources").glob("*")),
                  *sorted((mirror/"openwiki").glob("*.md")),

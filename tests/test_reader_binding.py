@@ -58,6 +58,22 @@ for line in sys.stdin:
 
 
 class Binding(unittest.TestCase):
+    def test_explicit_extract_route_and_stale_filter(self):
+        scope=runpy.run_path(str(CODE/'reader_scope.py'))
+        guard=scope['guard_call']
+        raw='openwiki/aabbccddeeff0011.md'
+        model='openwiki/summary-aabbccddeeff0011.md'
+        extract='openwiki/source-extract-aabbccddeeff0011.md'
+        rows=[{'kind':'x','ref':[raw],'content':'raw'}, {'kind':'x','ref':[model],'content':'model'}, {'kind':'x','ref':[extract],'content':'extract'}]
+        def call(op,args):
+            return {'results':rows} if op=='search' else {'ok':True}
+        self.assertEqual(guard(call,'read',{'page':extract},lambda:{extract}),{'ok':True})
+        self.assertEqual(guard(call,'read',{'page':extract},lambda:set()),{'status':'withheld_stale_summary'})
+        self.assertEqual(guard(call,'search',{},lambda:{model})['results'],rows[:2])
+        self.assertEqual(guard(call,'search',{},lambda:{extract})['results'],[rows[0],rows[2]])
+        def unsafe(op,args):return {'results':[{'kind':'x','ref':['openwiki/source-extract-other.md'],'content':'unsafe'}]}
+        with self.assertRaises(ValueError):guard(unsafe,'search',{},lambda:{extract})
+
     def test_pinned_stock_dispatch_preserves_raw_and_withholds_stale_and_errors(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

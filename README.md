@@ -117,13 +117,20 @@ identifiers (not success assertions), and references to the remaining full
 original units. It reuses the authoritative raw mirror instead of copying
 the entire note. It cannot claim semantic/model completion.
 
-The existing current model ready record always takes precedence and is
-never rewritten by extractive mode. The publisher/reader must use the
-same reviewed release: they rederive the exact extractive inventory from
-the current source bytes and mirror before treating a complete extractive
-leaf as ready, distinguish its producer in the marker and native Claim,
-and use the unchanged source-current/page-receipt guard. No partial/stale
-leaf becomes current. Existing model scopes, prompts and guard remain.
+The existing current model ready record always takes precedence. The default
+model publisher never substitutes an extractive record. Only the separately
+approved `publish.py --source-extractive --preserve-existing` route publishes
+this index, at `openwiki/source-extract-<slug>.md` with its own
+`source_extract_inputs/<slug>.json` marker and independent
+`.git/openwiki-source-extract-receipt.json`. Old model pages, markers, ready
+records, and the entire model publication receipt remain unchanged even
+when the model for that slug has become stale. Each native plan is scoped
+to its own namespace. The publisher/reader must use the same reviewed
+release: the explicit source-extract read/search result is eligible only
+when no verified current model record exists and the exact current source,
+whole-source inventory, rendered receipt, and native page bytes agree.
+No partial/stale leaf becomes current. Existing model prompts and resource
+guard remain; this code does not install or enable the optional route.
 
 When a later guarded model run sees an older checkpoint, it may reuse
 only an explicit verified fragment from the same note, recipe and exact

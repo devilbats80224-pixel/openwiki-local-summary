@@ -40,11 +40,11 @@ class ExtractiveTests(unittest.TestCase):
         text='## 合成\n\n尚待核對。\n';item=self.set_source(text)
         got=self.g['extractive_record'](self.slug,item,text)
         fn=self.state/'ready-extractive'/(self.slug+'.json');fn.write_text(json.dumps(got))
-        self.assertEqual(self.p['canonical_ready']({self.slug:item})[self.slug],got)
+        self.assertEqual(self.p['canonical_extractive_ready']({self.slug:item})[self.slug],got)
         altered=dict(got,units=got['units'][:-1]);fn.write_text(json.dumps(altered))
-        with self.assertRaises(ValueError):self.p['canonical_ready']({self.slug:item})
+        with self.assertRaises(ValueError):self.p['canonical_extractive_ready']({self.slug:item})
         fn.write_text(json.dumps(got));new=self.set_source(text+'新內容。\n')
-        self.assertEqual(self.p['canonical_ready']({self.slug:new}),{})
+        self.assertEqual(self.p['canonical_extractive_ready']({self.slug:new}),{})
     def test_model_preferred_and_original_record_not_rewritten(self):
         text='原文已核對。\n';item=self.set_source(text)
         ex=self.g['extractive_record'](self.slug,item,text)
@@ -67,13 +67,100 @@ class ExtractiveTests(unittest.TestCase):
         self.assertIn('不代表已成功'.encode(),out)
         self.assertEqual(got['action_references'][0]['number'],'123456789')
         (self.repo/'openwiki').mkdir();(self.repo/'.git').mkdir()
-        page=self.repo/'openwiki'/f'summary-{self.slug}.md';page.write_bytes(out)
-        receipt=self.repo/'.git/openwiki-summary-receipt.json'
+        page=self.repo/'openwiki'/f'source-extract-{self.slug}.md';page.write_bytes(out)
+        receipt=self.repo/'.git/openwiki-source-extract-receipt.json'
         receipt.write_text(json.dumps({self.slug:dict(render_sha=H(out),page_sha=H(out))}))
-        self.assertEqual(self.p['current_summary_pages'](),{f'openwiki/summary-{self.slug}.md'})
+        # A separate current marker is required as well as page/receipt.
+        self.assertEqual(self.p['current_summary_pages'](),set())
+        marker_dir=self.repo/'source_extract_inputs';marker_dir.mkdir()
+        marker=marker_dir/(self.slug+'.json');marker.write_bytes(self.p['marker_bytes'](self.slug,got))
+        self.assertEqual(self.p['current_summary_pages'](),{f'openwiki/source-extract-{self.slug}.md'})
+        marker.write_bytes(b'wrong');self.assertEqual(self.p['current_summary_pages'](),set())
+        marker.write_bytes(self.p['marker_bytes'](self.slug,got))
         page.write_bytes(out+b'x');self.assertEqual(self.p['current_summary_pages'](),set())
         page.write_bytes(out);self.set_source(text+'後續更新。\n')
         self.assertEqual(self.p['current_summary_pages'](),set())
+    def test_extractive_publication_never_replaces_old_model_namespace(self):
+        old_text='合成舊模型原文。\n';old=self.set_source(old_text)
+        model=dict(version=1,slug=self.slug,title=old['title'],source_sha=old['sha256'],model='qwen3:1.7b',items=[dict(summary='舊模型已核對。',evidence='合成舊模型原文。')])
+        model_record=self.state/'ready'/(self.slug+'.json');model_record.write_text(json.dumps(model))
+        (self.repo/'openwiki').mkdir();(self.repo/'summary_inputs').mkdir();(self.repo/'.git').mkdir()
+        model_page=self.repo/'openwiki'/f'summary-{self.slug}.md'
+        model_marker=self.repo/'summary_inputs'/(self.slug+'.json')
+        model_receipt=self.repo/'.git/openwiki-summary-receipt.json'
+        model_bytes=self.p['render'](self.slug,model)
+        model_page.write_bytes(model_bytes);model_marker.write_text('old-model-marker')
+        model_receipt.write_text(json.dumps({self.slug:dict(render_sha=H(model_bytes),page_sha=H(model_bytes))}))
+        protected={p:H(p.read_bytes()) for p in (model_record,model_page,model_marker,model_receipt)}
+        new_text='## 合成新來源\n\n**現行狀態｜項目**：尚待核對。\n';item=self.set_source(new_text)
+        ex=self.g['extractive_record'](self.slug,item,new_text)
+        (self.state/'ready-extractive'/(self.slug+'.json')).write_text(json.dumps(ex))
+        plans=[];commands=[];jobs=[]
+        class Native:
+            def terminate(self):pass
+            def wait(self,timeout):return 0
+        def fake_git(*args):
+            commands.append(args);return ''
+        def fake_call(proc,name,**args):
+            if name=='begin':return {'status':'update','runId':'synthetic'}
+            if name=='submit_plan':
+                plans.append(args);jobs.extend(args['pages']);return {'status':'accepted'}
+            if name=='next_page':
+                return {'status':'complete'} if not jobs else {'status':'ready','job':{**jobs.pop(0),'id':'job'}}
+            if name in ('submit_page','finish'):return {'status':'complete'}
+            raise AssertionError(name)
+        pub=self.p['publish']
+        with patch.dict(pub.__globals__,{'git':fake_git,'send':lambda *a,**k:None,'c':fake_call}),patch.object(pub.__globals__['subprocess'],'Popen',return_value=Native()):
+            # Exercise the exact historical fallback when the separate
+            # producer does not yet exist, so RED proves the overwrite.
+            import inspect
+            flags={'producer':'extractive'} if 'producer' in inspect.signature(pub).parameters else {}
+            result=pub(preserve_existing=True,**flags)
+            self.assertEqual(result['written'],1)
+            self.assertEqual(pub(preserve_existing=True,**flags)['written'],0)
+        self.assertEqual({p:H(p.read_bytes()) for p in protected},protected)
+        self.assertTrue(plans and plans[0]['pages'][0]['path']==f'/openwiki/source-extract-{self.slug}.md')
+        self.assertEqual(plans[0]['pages'][0]['seedPaths'],[item['source'],f'source_extract_inputs/{self.slug}.json'])
+        self.assertFalse(any('summary_inputs' in ' '.join(c) for c in commands))
+        self.assertEqual(self.p['current_summary_pages'](),{f'openwiki/source-extract-{self.slug}.md'})
+        # Stale fallback must not be served, while all old model bytes remain.
+        self.set_source(new_text+'後續變更。\n')
+        self.assertEqual(self.p['current_summary_pages'](),set())
+        self.assertEqual({p:H(p.read_bytes()) for p in protected},protected)
+
+    def test_reader_prefers_current_model_and_rejects_stale_or_aliased_extractive(self):
+        text='合成原文已核對。\n';item=self.set_source(text)
+        (self.repo/'openwiki').mkdir();(self.repo/'.git').mkdir()
+        model=dict(version=1,slug=self.slug,title=item['title'],source_sha=item['sha256'],model='qwen3:1.7b',items=[dict(summary='已核對。',evidence='合成原文已核對。')])
+        ex=self.g['extractive_record'](self.slug,item,text)
+        record=self.state/'ready'/(self.slug+'.json');record.write_text(json.dumps(model))
+        (self.state/'ready-extractive'/(self.slug+'.json')).write_text(json.dumps(ex))
+        def stage(prefix,receipt,data):
+            rendered=self.p['render'](self.slug,data)
+            page=self.repo/'openwiki'/f'{prefix}-{self.slug}.md';page.write_bytes(rendered)
+            (self.repo/'.git'/receipt).write_text(json.dumps({self.slug:dict(render_sha=H(rendered),page_sha=H(rendered))}))
+            return page
+        mp=stage('summary','openwiki-summary-receipt.json',model)
+        ep=stage('source-extract','openwiki-source-extract-receipt.json',ex)
+        self.assertEqual(self.p['canonical_extractive_ready']({self.slug:item}),{})
+        model_pages={f'openwiki/summary-{self.slug}.md'}
+        self.assertEqual(self.p['current_summary_pages'](),model_pages)
+        # Malformed fallback proof cannot hide a valid model-current result.
+        (self.repo/'.git/openwiki-source-extract-receipt.json').write_text('bad-json')
+        self.assertEqual(self.p['current_summary_pages'](),model_pages)
+        # An aliased source-extract marker directory is refused, before any
+        # native request and without touching the model marker.
+        (self.repo/'summary_inputs').mkdir()
+        old_marker=self.repo/'summary_inputs'/(self.slug+'.json');old_marker.write_text('model-marker')
+        alias=self.repo/'source_extract_inputs';alias.symlink_to(self.repo/'summary_inputs',target_is_directory=True)
+        pub=self.p['publish'];before=H(old_marker.read_bytes())
+        with patch.dict(pub.__globals__,{'git':lambda *a:''}):
+            with self.assertRaises(ValueError):pub(producer='extractive',preserve_existing=True)
+        self.assertEqual(H(old_marker.read_bytes()),before)
+        self.assertTrue(ep.is_file());self.assertTrue(mp.is_file())
+        # Current source changes, both old leaves retained but not served.
+        self.set_source(text+'新修訂。\n');self.assertEqual(self.p['current_summary_pages'](),set())
+
     def test_historical_explicit_fragment_reuse_and_old_cache_preserved(self):
         first='## 第一\n第一段已保留。\n'
         oldmid='## 第二\n原版尚待確認。\n'

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 OLD=r"^openwiki/(?:quickstart|[0-9a-f]{16})\.md$"
-NEW=r"^openwiki/(?:quickstart|(?:summary-)?[0-9a-f]{16})\.md$"
+NEW=r"^openwiki/(?:quickstart|(?:(?:summary|source-extract)-)?[0-9a-f]{16})\.md$"
 
 
 def adjust(data):
@@ -21,7 +21,8 @@ def _summary_leaf(value):
     if type(value) is not str:
         raise ValueError("OPENWIKI_READER_UNKNOWN_REF")
     path=value.split("#",1)[0]
-    match=re.fullmatch(r"/?(?:openwiki/)?(summary-[0-9a-f]{16}\.md)",path)
+    match=re.fullmatch(r"/?(?:openwiki/)?((?:summary|source-extract)-[0-9a-f]{16}\.md)",path)
+    if not match and re.search(r"(?:^|/)(?:summary|source-extract)-",path):raise ValueError("OPENWIKI_READER_UNKNOWN_REF")
     return "openwiki/"+match[1] if match else None
 
 
