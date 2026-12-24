@@ -1,5 +1,6 @@
 """Incremental and local-only render of the formal Obsidian mirror."""
 import argparse
+import errno
 from contextlib import ExitStack, contextmanager
 import fcntl
 from hashlib import sha256
@@ -105,6 +106,15 @@ class LocalSessionGuard:
         self.check(phase)
         self.report(phase,"done")
         return value
+
+    def pause_local_port(self):
+        # A bind-only wait exhausted its bounded retry window. Do not mark a
+        # note failed: no source fragment or model invocation was attempted.
+        self.check("model_bind")
+        with self.mutex:
+            self.reason = "local_port_busy"
+            self.report("model_bind","paused",reason=self.reason)
+        raise LocalSessionPaused(self.reason)
 
     def remaining(self, limit):
         return min(limit,max(.01,self.deadline-self.now()))
@@ -297,27 +307,91 @@ def batches(text):
                 yield value
             pos = stop
 
+def startup_errno(exc):
+    # Only a bounded OS error number; no exception text, paths or arguments.
+    number = getattr(exc,"errno",None)
+    if number is None and isinstance(exc,URLError) and isinstance(exc.reason,OSError):
+        number = exc.reason.errno
+    return number if type(number) is int and 0 < number < 4096 else None
+
+
+@contextmanager
+def startup_stage(gate, phase, *, check_before=True):
+    if gate is not None:
+        if check_before:gate.check(phase)
+        gate.last_stage = phase
+        gate.report(phase,"start")
+    try:
+        yield
+    except LocalSessionPaused:
+        raise
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as exc:
+        if gate is not None:
+            gate.report(phase,"failure", errno=startup_errno(exc) if isinstance(exc,OSError) else None)
+        raise
+    else:
+        if gate is not None:
+            gate.report(phase,"done")
+
+
+def wait_for_loopback_bind(port, gate, *, sleep=time.sleep):
+    """Test the exact local endpoint without listening, reuse or connecting."""
+    # A single guarded round has at most 20 sleeps of .4 seconds (8 seconds
+    # sleep budget), plus bounded socket/probe time under the existing session
+    # deadline and pressure checks before each attempt. Unguarded callers
+    # retain the original single bind attempt.
+    for attempt in range(21 if gate is not None else 1):
+        with startup_stage(gate,"model_socket_open"):
+            candidate = socket.socket()
+        with candidate:
+            if gate is not None:
+                gate.check("model_bind")
+                gate.last_stage = "model_bind"
+            try:
+                candidate.bind(("127.0.0.1",port))
+            except OSError as exc:
+                if gate is None or exc.errno != errno.EADDRINUSE:
+                    if gate is not None:
+                        gate.report("model_bind","failure",errno=startup_errno(exc))
+                    raise
+                gate.report("model_bind","busy",errno=startup_errno(exc),attempt=attempt+1)
+            else:
+                if gate is not None:
+                    gate.report("model_bind","done",attempt=attempt+1)
+                return
+        # Close the temporary socket before waiting. Never touch the owner
+        # of an occupied endpoint, or reuse a socket that belongs to it.
+        if attempt == 20:
+            gate.pause_local_port()
+        gate.check("model_bind")
+        sleep(gate.remaining(.4))
+
+
 @contextmanager
 def model():
+    gate=ACTIVE_GATE
     modeldir = SETTING["model_dir"]
     manifest = modeldir/"manifests/registry.ollama.ai/library/qwen3/1.7b"
-    if h(manifest.read_bytes()) != PIN:
-        raise ValueError("OPENWIKI_SUMMARY_MODEL_PIN_MISMATCH")
-    for ref in list(json.loads(manifest.read_bytes())["layers"]) + [json.loads(manifest.read_bytes())["config"]]:
-        digest = ref["digest"]
-        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or not (modeldir/"blobs"/digest.replace(":","-")).is_file():
-            raise ValueError("OPENWIKI_SUMMARY_MODEL_NOT_INSTALLED")
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", PORT))
+    with startup_stage(gate,"model_manifest"):
+        if h(manifest.read_bytes()) != PIN:
+            raise ValueError("OPENWIKI_SUMMARY_MODEL_PIN_MISMATCH")
+        for ref in list(json.loads(manifest.read_bytes())["layers"]) + [json.loads(manifest.read_bytes())["config"]]:
+            digest = ref["digest"]
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest) or not (modeldir/"blobs"/digest.replace(":","-")).is_file():
+                raise ValueError("OPENWIKI_SUMMARY_MODEL_NOT_INSTALLED")
     mh = HERE/"model-home"
-    mh.mkdir(mode=0o700,exist_ok=True)
+    with startup_stage(gate,"model_home"):
+        mh.mkdir(mode=0o700,exist_ok=True)
     env = {"PATH":"/usr/local/bin:/usr/bin:/bin","HOME":str(mh),
            "OLLAMA_MODELS":str(modeldir),"OLLAMA_HOST":f"127.0.0.1:{PORT}",
            "OLLAMA_NO_CLOUD":"1","OLLAMA_MAX_LOADED_MODELS":"1","OLLAMA_NUM_PARALLEL":"1",
            "OLLAMA_KEEP_ALIVE":"2m","OLLAMA_CONTEXT_LENGTH":"4096"}
-    gate=ACTIVE_GATE
-    proc = subprocess.Popen([str(SETTING["ollama"]),"serve"],env=env,stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,start_new_session=gate is not None)
+    # Prepare all paths/env and check the guard before the final bind. Do not
+    # add a resource probe or other slow operation between close and spawn.
+    wait_for_loopback_bind(PORT,gate)
+    with startup_stage(gate,"model_spawn",check_before=False):
+        proc = subprocess.Popen([str(SETTING["ollama"]),"serve"],env=env,stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,start_new_session=gate is not None)
     def stop_owned(sig):
         if proc.poll() is not None:return
         try:
@@ -328,17 +402,22 @@ def model():
     with ExitStack() as owner:
         if gate is not None:owner.enter_context(gate.watch(stop_owned))
         try:
-            for _ in range(30):
-                try:
-                    with LOCAL.open(ENDPOINT+"/api/version",timeout=1):
-                        break
-                except OSError:
-                    if gate is not None:gate.check("server_ready")
-                    if proc.poll() is not None:
-                        raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_EXIT")
-                    time.sleep(.4)
-            else:
-                raise RuntimeError("OPENWIKI_SUMMARY_LOCAL_ENGINE_NOT_READY")
+            with startup_stage(gate,"model_readiness"):
+                for _ in range(30):
+                    try:
+                        with LOCAL.open(ENDPOINT+"/api/version",timeout=1):
+                            break
+                    except OSError as exc:
+                        if gate is not None:
+                            gate.check("model_readiness")
+                            gate.report("model_readiness","pending",errno=startup_errno(exc))
+                        if proc.poll() is not None:
+                            code="OPENWIKI_SUMMARY_LOCAL_ENGINE_EXIT"
+                            raise (ValueError(code) if gate is not None else RuntimeError(code))
+                        time.sleep(.4)
+                else:
+                    code="OPENWIKI_SUMMARY_LOCAL_ENGINE_NOT_READY"
+                    raise (ValueError(code) if gate is not None else RuntimeError(code))
             yield
         finally:
             stop_owned(signal.SIGTERM)
@@ -459,6 +538,7 @@ SAFE_FAILURES=frozenset({
     "OPENWIKI_SUMMARY_SOURCE_CHANGED","OPENWIKI_SUMMARY_CREDENTIAL_PATTERN",
     "OPENWIKI_SUMMARY_MODEL_RESPONSE","OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT",
     "OPENWIKI_SUMMARY_EMPTY","OPENWIKI_SUMMARY_STALE",
+    "OPENWIKI_SUMMARY_LOCAL_ENGINE_EXIT","OPENWIKI_SUMMARY_LOCAL_ENGINE_NOT_READY",
 })
 
 
