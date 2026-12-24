@@ -5,6 +5,7 @@ def claim_plan_args(run_id, mode, owner, pages, deletes):
     regexes = {
         "raw": r"/openwiki/(?:quickstart|[0-9a-f]{16})\.md",
         "summary": r"/openwiki/summary-[0-9a-f]{16}\.md",
+        "extractive": r"/openwiki/source-extract-[0-9a-f]{16}\.md",
     }
     if owner not in regexes or mode not in {"init", "update"} or (mode == "init" and owner != "raw"):
         raise ValueError("OPENWIKI_PLAN_SCOPE: invalid owner or mode")

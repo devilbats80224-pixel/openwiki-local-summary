@@ -115,7 +115,7 @@ def escape_literal(s):
     return re.sub(r"([\\`*_{}\[\]()#+.!|~-])",r"\\\1",s)
 
 def render_extractive(slug,x):
-    title=escape_literal(x["title"]);lines=[f"# {title}｜摘要", "",
+    title=escape_literal(x["title"]);lines=[f"# {title}｜來源摘錄索引", "",
         f"本機來源摘錄索引（非模型生成），未改寫或推論事實；[閱讀 Obsidian 完整原文鏡像]({slug}.md)。", "",
         "## 原文摘錄與位置", ""]
     refs=[];representative=False

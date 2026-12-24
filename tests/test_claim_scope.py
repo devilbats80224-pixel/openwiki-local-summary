@@ -35,6 +35,12 @@ class ClaimScopeRegression(unittest.TestCase):
         self.assertEqual(native_job_paths(req, [RAW, PENDING]), {SUMMARY},
             "SUMMARY_SCOPE_COLLISION: expected only current generated jobs; actual plan includes sibling jobs")
 
+    def test_extractive_is_distinct_and_never_takes_model_or_raw_jobs(self):
+        extractive="/openwiki/source-extract-0123456789abcdef.md"
+        req=policy("extractive",[extractive])
+        self.assertEqual(native_job_paths(req,[RAW,SUMMARY]),{extractive})
+        for owner,paths,deletes in (("extractive",[SUMMARY],[]),("extractive",[extractive],[SUMMARY]),("summary",[extractive],[]),("raw",[extractive],[])):
+            with self.assertRaisesRegex(ValueError,"OPENWIKI_PLAN_SCOPE"):policy(owner,paths,deletes)
     def test_wrong_owner_never_allowed_to_plan_or_delete(self):
         with self.assertRaisesRegex(ValueError, "OPENWIKI_PLAN_SCOPE"):
             policy("raw", [SUMMARY])
