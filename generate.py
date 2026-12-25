@@ -566,6 +566,73 @@ def dated_status_anchors(text):
     return protected
 
 
+# Closed nominal grammar, not a general sentence parser. Unknown subject
+# modifiers, verbs or embedded assertions do not earn this supplement.
+_PENDING_SOURCE_QUALIFIER=re.compile(
+    r"(?:(?:紅色|藍色|黃色|綠色|白色|黑色|紅|藍|黃|綠|白|黑|原始|現行|本次|該|此|新|舊)"
+    r"|第(?:[一二三四五六七八九十]|[1-9][0-9]?)(?:個|項)?"
+    r"|[A-Z]{1,8}[0-9]{1,8}(?:[-_.][A-Z0-9]{1,8})?[ \t]+)?"
+    r"(?:盒子|盒|設備|機台|模組|腔室|文件|原稿|來源|項目|結果|案例|步驟|資料|流程|報表|頁面|測試|檢查|驗證|模型|版本|紀錄|封裝|服務|程式)"
+    r"[ \t]*(?:尚未|仍未|未經|尚待|仍待)(?:檢查|確認|驗證|完成|通過|核對|測試|修復)[。！]?")
+
+
+def explicit_pending_source_clause(clause):
+    # Full-match only: a closed nominal subject + explicit terminal status.
+    # This cannot swallow a reported, negated, modal or embedded question
+    # prefix merely because the final words resemble a pending predicate.
+    return _PENDING_SOURCE_QUALIFIER.fullmatch(clause.strip()) is not None
+
+
+def selected_sentence_status_anchors(facts,text):
+    """Literal same-sentence pending qualifier, not an inferred current fact."""
+    prefix="原文同句："
+    evidence=[]
+    for fact in facts:
+        if type(fact) is not dict:continue
+        summary,source=fact.get("summary"),fact.get("evidence")
+        if (type(summary) is str and not summary.startswith(prefix)
+                and type(source) is str and 5<=len(source)<=100
+                and "\n" not in source and text.find(source)>=0 and text.find(source)==text.rfind(source)):
+            evidence.append(source)
+    if not evidence:return []
+    out=[];fence=None
+    for line in text.splitlines():
+        token=re.match(r" {0,3}(`{3,}|~{3,})(.*)$",line)
+        if fence is not None:
+            if token and token[1][0]==fence[0] and len(token[1])>=len(fence) and not token[2].strip():fence=None
+            continue
+        if token:fence=token[1];continue
+        # Plain complete prose only; do not reinterpret headings, examples,
+        # tables, links, code, quotations or mixed markup as current status.
+        if (not line or line[0].isspace() or line.startswith(("#","-","*",">","|"))
+                or re.search(r"""https?://|[<>`|\[\]「」『』“”‘’"']|例句|例如|範例|示例|例[：:]|假設|假如|如果|若""",line)
+                or SECRET.search(line)):
+            continue
+        for match in re.finditer(r"[^。！？]+[。！？]",line):
+            sentence=match[0].strip()
+            if (not sentence.endswith(("。","！")) or len(prefix+sentence)>145
+                    or text.find(sentence)!=text.rfind(sentence)):continue
+            clauses=list(re.finditer(r"[^，；]+",sentence))
+            if len(clauses)<2:continue
+            # Only an already selected exact subspan in a different clause.
+            # Preserve the entire sentence, including position and qualifier,
+            # rather than inventing the subject or a new status assertion.
+            selected=False
+            for source in evidence:
+                start=sentence.find(source)
+                if start<0:continue
+                end=start+len(source)
+                owner=next((c for c in clauses if c.start()<=start and end<=c.end()),None)
+                if owner is None:continue
+                if any(c is not owner and explicit_pending_source_clause(c[0]) for c in clauses):
+                    selected=True;break
+            if selected and not any(type(f) is dict and f.get("summary")==sentence
+                                    and f.get("evidence")==sentence for f in facts):
+                entry=dict(summary=prefix+sentence,evidence=sentence)
+                if entry not in out:out.append(entry)
+    return out
+
+
 def append_source_anchors(facts, text):
     """Preserve source-marked current facts without inferring new state."""
     protected=[]
@@ -593,6 +660,8 @@ def append_source_anchors(facts, text):
                 entry=dict(summary=summary,evidence=exact)
                 if entry not in protected:protected.append(entry)
     for entry in dated_status_anchors(text):
+        if entry not in protected:protected.append(entry)
+    for entry in selected_sentence_status_anchors(facts,text):
         if entry not in protected:protected.append(entry)
     anchored=protected+[x for x in facts if x not in protected]
     return append_action_references(anchored,text)

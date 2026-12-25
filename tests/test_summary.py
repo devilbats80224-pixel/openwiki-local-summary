@@ -72,6 +72,77 @@ class TestLocalPipeline(unittest.TestCase):
         separate = "### 下一項\n另一段完整的待辦資訊。\n"
         self.assertEqual(list(self.gen["batches"](source+separate)), [source,separate])
 
+    def test_selected_sentence_retains_omitted_adjacent_pending_status(self):
+        # Actual synthetic native run selected only the red-box evidence.
+        raw=("## 合成一\n紅色盒子包含三個方塊，藍色盒子尚未檢查。\n"
+             "## B\n黃盒已檢查。\n另一項尚未確認。\n")
+        selected=[{"summary":"紅色盒子包含三個方塊","evidence":"紅色盒子包含三個方塊"},
+                  {"summary":"黃盒已檢查。","evidence":"黃盒已檢查。"}]
+        expected={"summary":"原文同句：紅色盒子包含三個方塊，藍色盒子尚未檢查。",
+                  "evidence":"紅色盒子包含三個方塊，藍色盒子尚未檢查。"}
+        anchored=self.gen["append_source_anchors"](selected,raw)
+        self.assertEqual(anchored,[expected,*selected])
+        self.assertEqual(self.gen["append_source_anchors"](anchored,raw),anchored)
+        self.assertNotIn("另一項尚未確認。",[x["evidence"] for x in anchored])
+        # Same current SHA upgrades the retained fact without another model.
+        note=dict(self.note,sha256=hashlib.sha256(raw.encode()).hexdigest())
+        path=self.state/"ready"/(self.slug+".json")
+        record={"version":1,"slug":self.slug,"title":note["title"],"source_sha":note["sha256"],
+                "model":"qwen3:1.7b","items":selected}
+        path.write_text(json.dumps(record))
+        self.assertFalse(self.gen["valid_cache"](path,note,raw))
+        upgraded=self.gen["checked_cache_upgrade"](path,self.slug,note,raw)
+        self.assertEqual(upgraded["items"],anchored)
+        self.assertEqual(json.loads(path.read_bytes()),record)
+        self.assertIsNone(self.gen["checked_cache_upgrade"](path,self.slug,note,raw+"變更"))
+
+    def test_selected_pending_anchor_refuses_ambiguous_incomplete_or_unsafe_source(self):
+        fact={"summary":"紅色盒子包含三個方塊","evidence":"紅色盒子包含三個方塊"}
+        sentence="紅色盒子包含三個方塊，藍色盒子尚未檢查。"
+        variants=[
+           sentence+"\n"+sentence, "紅色盒子包含三個方塊，藍色盒子尚未檢查",
+           "紅色盒子包含三個方塊。藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，藍色盒子已檢查。",
+           chr(96)*3+"text\n"+sentence+"\n"+chr(96)*3,"> "+sentence,"| "+sentence+" |",
+           "[連結](https://example.invalid)"+sentence,"<tag>"+sentence,
+           sentence.replace("藍色盒子", "藍色盒子"+"字"*140),
+           "紅色盒子包含三個方塊，藍色盒子沒有待檢查項目。",
+           "紅色盒子包含三個方塊，藍色盒子已完成待檢查項目的核對。",
+           "例句：「紅色盒子包含三個方塊，藍色盒子尚未檢查。」",
+           "紅色盒子包含三個方塊，藍色盒子沒有尚未檢查項目。",
+           "紅色盒子包含三個方塊，藍色盒子已完成尚未檢查項目的核對。",
+           "紅色盒子包含三個方塊，藍色盒子尚未檢查？",
+           "範例：紅色盒子包含三個方塊，藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，藍色盒子並非尚未檢查。",
+           "紅色盒子包含三個方塊，藍色盒子不待檢查。",
+           "紅色盒子包含三個方塊，若藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，藍色盒子可能尚未檢查。",
+           "紅色盒子包含三個方塊，這不代表藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，目前無法確認藍色盒子是否尚未檢查。",
+           "紅色盒子包含三個方塊，尚不能斷定藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，這只是對藍色盒子尚未檢查的推測。",
+           "紅色盒子包含三個方塊，這證明不了藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，請想像藍色盒子尚未檢查。",
+           "紅色盒子包含三個方塊，無人知道藍色盒子尚未檢查。",
+           "例：紅色盒子包含三個方塊，藍色盒子尚未檢查。",
+        ]
+        for raw in variants:
+            with self.subTest(case=variants.index(raw)):
+                self.assertEqual(self.gen["append_source_anchors"]([fact],raw),[fact])
+        complete={"summary":"已保留原文狀態","evidence":sentence}
+        self.assertEqual(self.gen["append_source_anchors"]([complete],sentence),[complete])
+        whole={"summary":sentence,"evidence":sentence}
+        self.assertEqual(self.gen["append_source_anchors"]([fact,whole],sentence),[fact,whole])
+        repeated={"summary":"合成文字測試","evidence":"甲甲甲甲甲"}
+        self.assertEqual(self.gen["append_source_anchors"]([repeated],"甲甲甲甲甲甲，藍盒尚未檢查。"),[repeated])
+        for clause in ("藍色盒子尚未檢查","設備仍未驗證","第二個案例尚待確認","原始文件未經核對","A1 模組尚未測試"):
+            subject="紅色盒子包含三個方塊，"+clause+"。"
+            self.assertEqual(self.gen["append_source_anchors"]([fact],subject)[0],
+                             {"summary":"原文同句："+subject,"evidence":subject})
+        before="藍色盒子尚未檢查，紅色盒子包含三個方塊。"
+        self.assertEqual(self.gen["append_source_anchors"]([fact],before)[0],
+                         {"summary":"原文同句："+before,"evidence":before})
+
     def test_missing_explicit_action_reference_needs_selective_refresh(self):
         raw = "一般數字 66666666。 GitHub Actions 9876543210，全部通過。"
         note = dict(self.note, sha256=hashlib.sha256(raw.encode()).hexdigest())

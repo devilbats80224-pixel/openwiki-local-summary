@@ -167,6 +167,27 @@ any note. Existing verified source evidence remains reusable; selecting a
 smaller sufficient runtime capacity does not prove bit-identical generation.
 
 
+### Preserve an explicit qualifier in an already selected source sentence
+
+A model can return a correct literal excerpt but omit an adjacent pending
+status in the same sentence. For a uniquely occurring, already selected
+evidence subspan in a complete bounded plain sentence, if a different clause
+of that sentence explicitly says a check, verification or completion is
+pending, retain the exact full sentence as an additional literal
+`原文同句：` anchor. This does not infer current status, replace the selected model
+fact, force unrelated details into the summary or reconstruct missing text.
+Only a deliberately closed grammar of simple equipment/document/item nouns
+(with a finite modifier or bounded equipment identifier) and a terminal
+explicit pending predicate qualifies. It is not a general language parser:
+unsupported subjects, reported/embedded claims, nominal task descriptions,
+completed or negated statements, hypotheticals and questions remain
+uninterpreted.
+Ambiguous occurrences, incomplete/overlong sentences, quotation/examples,
+markup, fenced code, links and unrelated adjacent sentences are not eligible. An already retained
+exact full sentence needs no duplicate. Existing same-source validated cache
+refresh can add this deterministic anchor without loading the model; actual
+publication remains separately guarded.
+
 ### Query-scoped reader publication lock
 
 The previous reader acquired the same shared flock for its entire MCP session,
