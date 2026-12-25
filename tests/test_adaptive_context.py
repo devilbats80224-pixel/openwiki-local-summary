@@ -1,0 +1,176 @@
+"""Synthetic-only verification of full prompt context budgeting."""
+import hashlib
+import io
+from contextlib import redirect_stdout,redirect_stderr
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import test_summary
+
+
+class TestAdaptiveContext(unittest.TestCase):
+    def setUp(self):
+        test_summary.TestLocalPipeline.setUp(self)
+        self.globals = self.gen["infer"].__globals__
+        self.sample = "合成測試保留逐字來源。\nSynthetic example, no personal notes."
+        self.gate = self.gen["LocalSessionGuard"](seconds=120, probe=lambda:(1,0))
+        self.gate.adaptive_context = True
+        self.gate.context_proof = SimpleNamespace(current=lambda: True)
+        self.sent = []
+        fixture = self
+        class Local:
+            def open(self, req, timeout):
+                fixture.sent.append(json.loads(req.data))
+                return io.StringIO(json.dumps({"model":"qwen3:1.7b","done":True,
+                    "message":{"content":"{\"items\":[]}"}}))
+        self.local = Local()
+
+    def call(self, chunk, mode=0):
+        with patch.dict(self.globals, {"LOCAL":self.local,"ACTIVE_GATE":self.gate}):
+            return self.gen["infer"](chunk, mode)
+
+    def test_exact_existing_synthetic_prompt_budgets(self):
+        self.assertEqual(self.call(self.sample,0), [])
+        self.assertEqual(self.call(self.sample,1), [])
+        self.assertEqual([x["options"]["num_ctx"] for x in self.sent],[2048,1024])
+        self.assertEqual([x["options"]["num_predict"] for x in self.sent],[430,430])
+        self.assertEqual([x["options"].get("num_batch") for x in self.sent],[128,128])
+        plan=self.gen["adaptive_context_plan"]
+        for request, length, digest in zip(self.sent,(592,515),(
+            "18d414ada015ff4cd9f678b065edb60b87655d1b96aa63db28f85dc86c923fa4",
+            "3759ee565cd72488a4cb67e9df88fb38453e021c4c1a3c417dcd8ed03343896f")):
+            request["options"].pop("num_batch",None)
+            request["options"]["num_ctx"]=4096
+            rendered=self.gen["render_pinned_context_prompt"](request)
+            self.assertEqual(len(rendered),length)
+            self.assertEqual(hashlib.sha256(rendered).hexdigest(),digest)
+            self.assertEqual(plan(request,self.gate.context_proof)["token_upper"],length+2)
+
+    def test_multibyte_and_exact_budget_boundaries(self):
+        self.call(self.sample)
+        request=self.sent[0]
+        request["options"].pop("num_batch",None)
+        request["options"]["num_ctx"]=4096
+        request["messages"][0]["content"]="s"
+        request["messages"][1]["content"]=""
+        plan=self.gen["adaptive_context_plan"]
+        proof=self.gate.context_proof
+        overhead=len(self.gen["render_pinned_context_prompt"](request))
+        for limit,next_limit in ((1024,2048),(2048,4096),(4096,None)):
+            size=limit-overhead-2-430-32
+            self.assertGreater(size,0)
+            request["messages"][1]["content"]="x"*size
+            self.assertEqual(plan(request,proof)["context"],limit)
+            request["messages"][1]["content"]+="x"
+            self.assertEqual(plan(request,proof)["context"],next_limit)
+        request["messages"][1]["content"]="中文🙂<|im_start|>\r\n"
+        raw=self.gen["render_pinned_context_prompt"](request)
+        self.assertIn(request["messages"][1]["content"].encode(),raw)
+        self.assertEqual(plan(request,proof)["token_upper"],len(raw)+2)
+
+    def test_unverified_identity_or_role_preserves_existing_context(self):
+        self.gate.context_proof=None
+        self.assertEqual(self.call(self.sample),[])
+        self.assertEqual(self.sent[-1]["options"],{"num_ctx":4096,"num_predict":430,"temperature":0})
+        self.gate.context_proof=SimpleNamespace(current=lambda:False)
+        self.assertEqual(self.call(self.sample),[])
+        self.assertNotIn("num_batch",self.sent[-1]["options"])
+        request=self.sent[-1]
+        proof=SimpleNamespace(current=lambda:False)
+        self.assertEqual(self.gen["adaptive_context_plan"](request,proof)["context"],4096)
+        request["messages"][1]["role"]="assistant"
+        self.assertEqual(self.gen["adaptive_context_plan"](request,SimpleNamespace(current=lambda:True))["context"],4096)
+        self.assertIsNone(self.gen["prove_adaptive_context_backend"]({"ollama":self.root/"absent","model_dir":self.root/"absent"}))
+
+    def test_invalid_utf8_and_excess_context_fail_before_transport(self):
+        for chunk in ("中"*2000,"invalid\ud800"):
+            self.gate=self.gen["LocalSessionGuard"](seconds=120, probe=lambda:(1,0))
+            self.gate.adaptive_context=True
+            self.gate.context_proof=SimpleNamespace(current=lambda:True)
+            self.sent.clear()
+            with self.assertRaises(self.gen["LocalSessionPaused"]):
+                self.call(chunk)
+            self.assertEqual(self.gate.reason,"context_budget")
+            self.assertEqual(self.sent,[])
+            self.assertNotIn(chunk,json.dumps(self.gate.details(),ensure_ascii=False))
+
+    def test_batch_changes_only_proven_runtime_capacity_not_source_or_evidence(self):
+        for mode in (0,1):
+            original,candidates=self.gen["summary_request"](self.sample,mode)
+            self.call(self.sample,mode)
+            actual=self.sent[-1]
+            self.assertEqual(actual["options"]["num_batch"],128)
+            self.assertIn(actual["options"]["num_ctx"],(1024,2048,4096))
+            self.assertEqual(actual["options"]["num_predict"],430)
+            without_capacity={**actual,"options":{**actual["options"]}}
+            without_capacity["options"].pop("num_batch")
+            without_capacity["options"]["num_ctx"]=4096
+            self.assertEqual(without_capacity,original)
+            # An unsupported prompt role is not a proven fit.
+            original["messages"][1]["role"]="assistant"
+            self.gen["apply_adaptive_context"](original,self.gate)
+            self.assertEqual(original["options"],{"num_ctx":4096,"num_predict":430,"temperature":0 if mode==0 else .1})
+            self.assertEqual(candidates,self.gen["summary_request"](self.sample,mode)[1])
+
+    def test_default_request_unchanged(self):
+        self.gate.adaptive_context=False
+        self.assertEqual(self.call(self.sample), [])
+        self.assertEqual(self.sent[-1]["options"],{"num_ctx":4096,"num_predict":430,"temperature":0})
+
+
+    def test_current_backend_file_witness_detects_changes(self):
+        file=self.root/"synthetic-pinned.bin";file.write_bytes(b"synthetic")
+        witness=self.gen["_context_pinned_file"](file,9,hashlib.sha256(b"synthetic").hexdigest())
+        self.assertIsNotNone(witness)
+        absent=self.root/"alternate-backend"
+        proof=self.gen["AdaptiveContextProof"]((witness,),(absent,))
+        self.assertTrue(proof.current())
+        absent.mkdir();self.assertFalse(proof.current());absent.rmdir()
+        file.write_bytes(b"changed!!");self.assertFalse(proof.current())
+        self.assertIsNone(self.gen["_context_pinned_file"](file,9,hashlib.sha256(b"synthetic").hexdigest()))
+
+    def test_overbudget_first_fragment_never_starts_server_or_ready(self):
+        raw=("## 合成長段\n"+"中"*2000).encode()
+        item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        main=self.gen["main"]
+        def no_model(*a,**kw):self.fail("overbudget must hold before server spawn")
+        with patch.dict(main.__globals__,{"model":no_model,
+                    "prove_adaptive_context_backend":lambda setting: self.gate.context_proof,
+                    "host_pressure":lambda: (1,0)}):
+            with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context"]),redirect_stdout(io.StringIO()):
+                main()
+        status=json.loads((self.state/"generation-status.json").read_bytes())
+        self.assertEqual(status["resource_pause"],"context_budget")
+        self.assertEqual(status["failed"],0);self.assertEqual(status["calls"],0);self.assertEqual(status["pending_after"],1)
+        self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+        self.assertFalse((self.state/"fragment-progress"/(self.slug+".json")).exists())
+        self.assertFalse((self.state/"summary-retry.json").exists())
+
+    def test_context_hold_preserves_existing_exact_prefix(self):
+        first="## 合成一\n原始來源仍保持不變。\n"
+        long="## 合成二\n"+"中"*2000
+        text=first+long
+        item=dict(self.note,sha256=hashlib.sha256(text.encode()).hexdigest())
+        directory=self.state/"fragment-progress";directory.mkdir()
+        resume=self.gen["collect_verified_fragments"]
+        def compute(chunk,trace):
+            if chunk==first:return [{"summary":"這段已完成測試。","evidence":"原始來源仍保持不變。"}]
+            self.call(chunk)
+            self.fail("overbudget may not complete")
+        with self.assertRaises(self.gen["LocalSessionPaused"]):
+            resume(directory,self.slug,item,text,{},compute=compute)
+        saved=json.loads((directory/(self.slug+".json")).read_bytes())
+        self.assertEqual(len(saved["fragments"]),1)
+        self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
+        self.assertEqual(self.sent,[])
+        self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+
+    def test_adaptive_context_requires_explicit_guard(self):
+        for args in (["generate.py","--adaptive-context"],["generate.py","--source-extractive","--adaptive-context"]):
+            with patch("sys.argv",args),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                self.gen["main"]()

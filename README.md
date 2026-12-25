@@ -88,6 +88,62 @@ Runtime-only guards preserve the previous exact source/chunk/evidence recipe.
 No change to model pin, context size, prompts, or the independent publisher.
 
 
+### Optional proven full-prompt context planning (not enabled by default)
+
+The default command, existing fragment partition, prompts, 430-token response
+allowance, evidence validation and fragment recipe are unchanged.
+A future separately authorized guarded trial may add
+`--adaptive-context`; it requires the explicit guarded-session/chunk-limit
+options. The current live release must not be switched merely by merging
+this source-only change.
+
+The opt-in accepts only the pinned Qwen3 1.7B manifest, exact complete GGUF
+tokenizer metadata prefix, template and all bounded non-weight manifest blobs, and exact supported Mac ARM64 Ollama
+and its colocated llama-server binary. The version-pinned
+[backend path search](https://github.com/ollama/ollama/blob/v0.40.21/ml/path.go)
+and [runner selection](https://github.com/ollama/ollama/blob/v0.40.21/llm/llama_binary.go)
+are checked conservatively; a different or changed backend falls back to the
+existing 4096 context. Only metadata and executable hashes are read for this
+proof, not the model weights or private note bodies. The resource guard and
+owned process lifecycle are unchanged.
+
+The verified tokenizer metadata contains all 256 byte symbols and every
+151,387 merge output. The exact bundled
+[Qwen2/GPT2 byte-BPE source](https://github.com/ggml-org/llama.cpp/blob/59b716523f1ba73be12a9f0f51eb4c072b7fa523/src/llama-vocab.cpp)
+and [byte mapping](https://github.com/ggml-org/llama.cpp/blob/59b716523f1ba73be12a9f0f51eb4c072b7fa523/src/unicode.cpp)
+support a conservative upper bound of full rendered UTF-8 byte length plus
+two possible BOS/EOS tokens. This is not an approximate tokenizer count.
+The full pinned two-message template, including special tokens and no-think
+suffix, is rendered for the bound. A request selects 1024, 2048 or 4096 only
+when that upper bound plus all 430 response tokens and 32 additional slack
+fits. A known over-budget or invalid UTF-8 prompt pauses before transport
+(and before first server startup), retaining earlier exact fragments without
+a failed-note penalty or a ready receipt. There is no truncation, automatic
+source split, context guess, model substitution or change to existing
+literal-evidence checks.
+
+For a proven fitting request only, the same opt-in explicitly sets
+`num_batch=128`. The pinned installed Ollama binary identifies upstream
+revision e0e730131950d51c7a75b4381237212d9d1652e1 with a dirty build marker;
+the installed JSON option and batch-forwarding function symbols are present,
+and the pinned native server's help exposes both logical and physical batch
+limits. The corresponding upstream
+[request option](https://github.com/ollama/ollama/blob/e0e730131950d51c7a75b4381237212d9d1652e1/api/types.go#L717)
+and [batch argument mapping](https://github.com/ollama/ollama/blob/e0e730131950d51c7a75b4381237212d9d1652e1/llm/llama_server.go#L648-L660)
+describe a compute-batch limit, not a chat prompt truncation limit.
+128 is a conservative candidate below the upstream default 512; the full
+rendered prompt and response budget are unchanged. An unfamiliar backend or
+unsupported prompt does not receive the batch option. Actual installed
+runtime forwarding, resource savings and semantic quality are not yet
+demonstrated by this source-only change.
+
+Only synthetic request tests and hash/metadata evidence are provided here;
+the optional resource savings and real-model output quality still require
+an independently authorized guarded trial, before enabling this route for
+any note. Existing verified source evidence remains reusable; selecting a
+smaller sufficient runtime capacity does not prove bit-identical generation.
+
+
 ### Query-scoped reader publication lock
 
 The previous reader acquired the same shared flock for its entire MCP session,
