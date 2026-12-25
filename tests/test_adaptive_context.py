@@ -385,13 +385,220 @@ class TestAdaptiveContext(unittest.TestCase):
         self.assertEqual((self.src/item["path"]).read_bytes(),raw)
 
     def test_split_requires_explicit_adaptive_and_guard(self):
-        for args in (["generate.py","--adaptive-split"],["generate.py","--source-extractive","--adaptive-split"]):
+        for args in (["generate.py","--adaptive-split"],["generate.py","--source-extractive","--adaptive-split"],
+                     ["generate.py","--adaptive-split-2048"],["generate.py","--source-extractive","--adaptive-split-2048"],
+                     ["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split-2048"]):
             with patch("sys.argv",args),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 self.gen["main"]()
         p=self.gate.context_proof
         self.assertIsNone(self.gen["adaptive_split_plan"](self.split_case(2),None))
         self.assertIsNone(self.gen["adaptive_split_plan"]("中"*5000,p))
         self.assertIsNone(self.gen["adaptive_split_plan"]("invalid\ud800",p))
+
+    def test_strict_2048_split_two_and_four_children_and_refuse_oversize(self):
+        for count,chunk in ((2,"甲"*300+"\n"+"乙"*300),(4,self.split_case(2))):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=True;gate.context_limit=2048
+            gate.context_proof=SimpleNamespace(current=lambda:True)
+            plan=self.gen["adaptive_split_plan"](chunk,gate.context_proof,limit=2048)
+            self.assertEqual(len(plan),count)
+            self.assertEqual("".join(p for p,_ in plan),chunk)
+            self.assertEqual(max(n for _,n in plan),2048)
+            sent=[]
+            def fake(piece,mode):
+                request,_=self.gen["summary_request"](piece,mode)
+                before=json.loads(json.dumps(request))
+                self.gen["apply_adaptive_context"](request,gate)
+                self.assertEqual(request["messages"],before["messages"])
+                self.assertEqual(request["format"],before["format"])
+                self.assertEqual(request["options"],{"num_ctx":2048,"num_batch":128,"num_predict":430,"temperature":0 if mode==0 else .1})
+                sent.append(piece)
+                return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+            with patch.dict(self.globals,{"infer":fake}):
+                results=self.gen["summarize_adaptive_split"](chunk,plan,{"calls":0},gate,current=lambda:True)
+            self.assertEqual(sent,[p for p,_ in plan]);self.assertEqual(len(results),count)
+        self.assertIsNone(self.gen["adaptive_split_plan"](self.split_case(4),gate.context_proof,limit=2048))
+        # Existing broader and default routes are not changed.
+        self.assertEqual(len(self.gen["adaptive_split_plan"](self.split_case(4),gate.context_proof)),4)
+
+    def test_strict_2048_denies_unknown_stale_larger_or_legacy_before_transport(self):
+        for mode in ("unknown","stale","large","held4096","legacy"):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=True;gate.context_limit=2048
+            gate.context_proof=None if mode=="unknown" else SimpleNamespace(current=lambda:mode!="stale")
+            if mode=="held4096":gate.session_capacity=(4096,128)
+            if mode=="legacy":gate.session_capacity=(2048,None)
+            request,_=self.gen["summary_request"](self.split_case(2) if mode=="large" else self.sample,0)
+            before=json.loads(json.dumps(request))
+            with self.assertRaises(self.gen["LocalSessionPaused"]):
+                self.gen["apply_adaptive_context"](request,gate)
+            self.assertEqual(request,before)
+            self.assertEqual(gate.reason,"context_budget")
+
+    def test_strict_2048_both_modes_and_stable_capacity(self):
+        gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+        gate.adaptive_context=True;gate.context_limit=2048
+        gate.context_proof=SimpleNamespace(current=lambda:True)
+        # Format-1 can exceed the cap even when full source mode fits.
+        chunk="\n".join("item %03d"%i for i in range(100))
+        plans=[self.gen["adaptive_context_plan"](self.gen["summary_request"](chunk,m)[0],gate.context_proof) for m in (0,1)]
+        self.assertEqual([p["context"] for p in plans],[2048,4096])
+        split=self.gen["prepare_strict_parent"](chunk,gate)
+        self.assertEqual(len(split),2);self.assertEqual("".join(p for p,_ in split),chunk)
+        for piece,_ in split:
+            for mode in (0,1):
+                request,_=self.gen["summary_request"](piece,mode)
+                self.gen["apply_adaptive_context"](request,gate)
+                self.assertEqual(request["options"]["num_ctx"],2048)
+                self.assertEqual(request["options"]["num_batch"],128)
+        self.assertIsNone(self.gen["prepare_strict_parent"](self.sample,gate))
+        request,_=self.gen["summary_request"](self.sample,1)
+        self.gen["apply_adaptive_context"](request,gate)
+        self.assertEqual(request["options"]["num_ctx"],2048)
+        gate.context_proof=SimpleNamespace(current=lambda:False)
+        with self.assertRaises(self.gen["LocalSessionPaused"]):
+            self.gen["prepare_strict_parent"](self.sample,gate)
+
+    def test_strict_2048_main_atomic_original_parent(self):
+        from contextlib import contextmanager
+        raw=("甲"*300+"\n"+"乙"*300).encode()
+        item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        events=[]
+        @contextmanager
+        def fake_model():
+            gate=self.globals["ACTIVE_GATE"]
+            self.assertEqual(gate.session_capacity,(2048,128))
+            events.append("start");yield;events.append("stop")
+        def fake_infer(piece,mode):
+            gate=self.globals["ACTIVE_GATE"];request,_=self.gen["summary_request"](piece,mode)
+            self.gen["apply_adaptive_context"](request,gate)
+            self.assertEqual(request["options"]["num_ctx"],2048)
+            self.assertEqual(request["options"]["num_batch"],128)
+            events.append("child")
+            self.assertFalse((self.state/"fragment-progress"/(self.slug+".json")).exists())
+            return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+        with patch.dict(self.globals,{"model":fake_model,"infer":fake_infer,"prove_adaptive_context_backend":lambda setting:self.gate.context_proof,"host_pressure":lambda:(1,0)}):
+            with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split","--adaptive-split-2048"]),redirect_stdout(io.StringIO()):
+                self.gen["main"]()
+        self.assertEqual(events,["start","child","child","stop"])
+        status=json.loads((self.state/"generation-status.json").read_bytes())
+        self.assertEqual((status["updated"],status["calls"],status["fragments_checked"]),(1,2,1))
+        self.assertEqual(status["failed"],0);self.assertEqual(status["pending_after"],0)
+        saved=json.loads((self.state/"fragment-progress"/(self.slug+".json")).read_bytes())
+        self.assertEqual(len(saved["fragments"]),1);self.assertEqual(saved["fragments"][0]["hash"],item["sha256"])
+        self.assertEqual((self.src/item["path"]).read_bytes(),raw)
+
+    def test_strict_2048_no_partial_parent_on_over_cap_or_mid_failure(self):
+        for mode in ("overcap","middle"):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=True;gate.context_limit=2048
+            gate.context_proof=SimpleNamespace(current=lambda:True)
+            first="## 第一段\n原始來源保持不變。\n"
+            parent="## 第二段\n"+"甲"*600+"\n"+"乙"*600
+            text=first+parent;item=dict(self.note,sha256=hashlib.sha256(text.encode()).hexdigest())
+            directory=self.state/("cap-"+mode);directory.mkdir()
+            plan=self.gen["adaptive_split_plan"](parent,gate.context_proof,limit=2048)
+            self.assertEqual(len(plan),4);seen=[]
+            def fake(piece,m):
+                seen.append(piece)
+                if mode=="middle" and piece==plan[1][0]:return []
+                row={"summary":"合成測試內容。","evidence":piece.strip()[:8]}
+                return [row]*3 if mode=="overcap" else [row]
+            def compute(chunk,trace):
+                if chunk==first:return [{"summary":"第一段已核對。","evidence":"原始來源保持不變。"}]
+                self.assertEqual(chunk,parent)
+                return self.gen["summarize_adaptive_split"](chunk,plan,trace,gate,current=lambda:True)
+            with patch.dict(self.globals,{"infer":fake}),self.assertRaises(self.gen["LocalSessionPaused"]):
+                self.gen["collect_verified_fragments"](directory,self.slug,item,text,{"calls":0},compute=compute)
+            saved=json.loads((directory/(self.slug+".json")).read_bytes())
+            self.assertEqual(len(saved["fragments"]),1)
+            self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
+            self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+
+    def test_actual_strict_model_spawn_environment_and_stale_reservation(self):
+        modeldir=self.root/"model"
+        manifest=modeldir/"manifests/registry.ollama.ai/library/qwen3/1.7b"
+        manifest.parent.mkdir(parents=True);(modeldir/"blobs").mkdir()
+        digest="sha256:"+"a"*64
+        (modeldir/"blobs"/digest.replace(":","-")).write_bytes(b"synthetic")
+        manifest.write_text(json.dumps({"layers":[{"digest":digest}],"config":{"digest":digest}}))
+        pin=self.gen["h"](manifest.read_bytes())
+        class Binder:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def bind(self,addr):pass
+        for limit,capacity in ((None,None),(2048,(1024,128)),(2048,(2048,128))):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=limit is not None;gate.context_limit=limit;gate.session_capacity=capacity
+            gate.context_proof=SimpleNamespace(current=lambda:True)
+            def captured(*args,**kw):
+                expected="4096" if capacity is None else str(capacity[0])
+                self.assertEqual(kw["env"]["OLLAMA_CONTEXT_LENGTH"],expected)
+                self.assertEqual(kw["env"]["OLLAMA_NUM_PARALLEL"],"1")
+                self.assertTrue(kw["start_new_session"])
+                raise OSError("synthetic stop before spawn")
+            with patch.dict(self.globals,{"ACTIVE_GATE":gate,"PIN":pin}),patch("socket.socket",return_value=Binder()),patch("subprocess.Popen",side_effect=captured) as spawn:
+                with self.assertRaises(OSError):
+                    with self.gen["model"]():self.fail("native model invoked")
+                spawn.assert_called_once()
+        for mode in ("missing","unknown","stale","larger","wrong_batch","transition","reservation_drift","cap_drift","adaptive_drift"):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=True;gate.context_limit=2048
+            gate.session_capacity=None if mode=="missing" else (4096,128) if mode=="larger" else (2048,None) if mode=="wrong_batch" else (2048,128)
+            probes=[]
+            def proof():
+                probes.append(True)
+                if mode=="reservation_drift" and len(probes)>=2:gate.session_capacity=(1024,128)
+                if mode=="cap_drift" and len(probes)>=2:gate.context_limit=None
+                if mode=="adaptive_drift" and len(probes)>=2:gate.adaptive_context=False
+                return mode!="stale" and (mode!="transition" or len(probes)==1)
+            gate.context_proof=None if mode=="unknown" else SimpleNamespace(current=proof)
+            with patch.dict(self.globals,{"ACTIVE_GATE":gate,"PIN":pin}),patch("socket.socket",return_value=Binder()),patch("subprocess.Popen") as spawn:
+                with self.assertRaises(self.gen["LocalSessionPaused"]):
+                    with self.gen["model"]():self.fail("invalid strict spawn")
+                spawn.assert_not_called()
+            self.assertEqual(gate.reason,"context_budget")
+
+    def test_strict_2048_main_rechecks_proof_before_native_start(self):
+        raw=self.sample.encode();item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        original=self.gen["prepare_strict_parent"]
+        def lose_after_reserve(chunk,gate):
+            result=original(chunk,gate)
+            self.assertIsNone(result);self.assertEqual(gate.session_capacity,(2048,128))
+            gate.context_proof=SimpleNamespace(current=lambda:False)
+            return result
+        def no_model():self.fail("last pre-spawn proof was stale")
+        with patch.dict(self.globals,{"model":no_model,"prepare_strict_parent":lose_after_reserve,
+                "prove_adaptive_context_backend":lambda setting:self.gate.context_proof,"host_pressure":lambda:(1,0)}):
+            with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split","--adaptive-split-2048"]),redirect_stdout(io.StringIO()):
+                self.gen["main"]()
+        status=json.loads((self.state/"generation-status.json").read_bytes())
+        self.assertEqual(status["resource_pause"],"context_budget")
+        self.assertEqual(status["calls"],0);self.assertEqual(status["failed"],0)
+        self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+
+    def test_strict_2048_main_no_start_on_over_cap_or_unknown(self):
+        for unknown in (False,True):
+            raw=(self.sample if unknown else self.split_case(4)).encode()
+            item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+            (self.src/item["path"]).write_bytes(raw)
+            (self.mirror/item["source"]).write_bytes(raw)
+            (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+            def no_model():self.fail("strict cap held source started model")
+            with patch.dict(self.globals,{"model":no_model,"prove_adaptive_context_backend":lambda setting:None if unknown else self.gate.context_proof,"host_pressure":lambda:(1,0)}):
+                with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split","--adaptive-split-2048"]),redirect_stdout(io.StringIO()):
+                    self.gen["main"]()
+            status=json.loads((self.state/"generation-status.json").read_bytes())
+            self.assertEqual(status["resource_pause"],"context_budget")
+            self.assertEqual(status["calls"],0);self.assertEqual(status["failed"],0)
+            self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+            self.assertFalse((self.state/"fragment-progress"/(self.slug+".json")).exists())
 
     def test_adaptive_context_requires_explicit_guard(self):
         for args in (["generate.py","--adaptive-context"],["generate.py","--source-extractive","--adaptive-context"]):

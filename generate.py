@@ -195,15 +195,23 @@ def adaptive_context_plan(request, proof):
                 prompt_bytes=len(prompt),token_upper=upper)
 
 
-def adaptive_split_plan(chunk, proof):
+def adaptive_split_plan(chunk, proof, *, limit=4096):
     """At most four exact ordered children, never change a source byte."""
+    if type(limit) is not int or limit not in (2048,4096):return None
     request,_=summary_request(chunk,0)
     parent=adaptive_context_plan(request,proof)
-    if parent["reason"]!="over_budget":return None
+    if limit==4096:
+        if parent["reason"]!="over_budget":return None
+    else:
+        fallback,_=summary_request(chunk,1)
+        if fallback is None:return None
+        parents=(parent,adaptive_context_plan(fallback,proof))
+        if any(p["reason"] not in ("fit","over_budget") for p in parents):return None
+        if all(p["reason"]=="fit" and p["context"]<=limit for p in parents):return None
     def partition(piece,depth):
         requests=[summary_request(piece,mode)[0] for mode in (0,1)]
         plans=[adaptive_context_plan(r,proof) if r is not None else None for r in requests]
-        if all(p is not None and p["reason"]=="fit" for p in plans):
+        if all(p is not None and p["reason"]=="fit" and p["context"]<=limit for p in plans):
             return [(piece,max(p["context"] for p in plans))]
         if depth>=2 or any(p is None or p["reason"] not in ("fit","over_budget") for p in plans):return []
         mid=len(piece)//2
@@ -219,9 +227,11 @@ def adaptive_split_plan(chunk, proof):
 
 def prepare_adaptive_split(chunk, plan, gate):
     """Reserve a common proven tier before the first child or server start."""
-    if plan is None or adaptive_split_plan(chunk,gate.context_proof)!=plan:
+    limit=gate.context_limit or 4096
+    if plan is None or adaptive_split_plan(chunk,gate.context_proof,limit=limit)!=plan:
         gate.pause_context_budget()
     capacity=max(n for _,n in plan)
+    if capacity>limit:gate.pause_context_budget()
     # Select a real complete request which independently proves the common
     # tier. Never fabricate a capacity request or omit a smaller child.
     for piece,n in plan:
@@ -235,7 +245,7 @@ def prepare_adaptive_split(chunk, plan, gate):
             if selected["context"]==capacity:
                 with gate.mutex:
                     expected=gate.session_capacity or (capacity,ADAPTIVE_BATCH)
-                    if expected[0]<capacity or expected[1]!=ADAPTIVE_BATCH:
+                    if not capacity<=expected[0]<=limit or expected[1]!=ADAPTIVE_BATCH:
                         gate.pause_context_budget()
                     apply_adaptive_context(request,gate,preflight=True)
                     confirmed=adaptive_context_plan(request,gate.context_proof)
@@ -245,6 +255,33 @@ def prepare_adaptive_split(chunk, plan, gate):
                     gate.report("context_budget","adaptive_split_plan",pieces=len(plan),session_context=gate.session_capacity[0])
                     return
     gate.pause_context_budget()
+
+
+def prepare_strict_parent(chunk,gate):
+    """Hard 2048 cap: both modes proved before startup or exact split."""
+    gate.check("context_budget")
+    if gate.context_limit!=2048:gate.pause_context_budget()
+    requests=[summary_request(chunk,mode)[0] for mode in (0,1)]
+    if any(r is None for r in requests):gate.pause_context_budget()
+    plans=[adaptive_context_plan(r,gate.context_proof) for r in requests]
+    if any(p["reason"] not in ("fit","over_budget") for p in plans):
+        gate.pause_context_budget()
+    if any(p["reason"]=="over_budget" or p["context"]>2048 for p in plans):
+        split=adaptive_split_plan(chunk,gate.context_proof,limit=2048)
+        if split is None:gate.pause_context_budget()
+        prepare_adaptive_split(chunk,split,gate)
+        return split
+    capacity=max(p["context"] for p in plans)
+    request=requests[next(i for i,p in enumerate(plans) if p["context"]==capacity)]
+    with gate.mutex:
+        expected=gate.session_capacity or (capacity,ADAPTIVE_BATCH)
+        if not capacity<=expected[0]<=2048 or expected[1]!=ADAPTIVE_BATCH:
+            gate.pause_context_budget()
+        apply_adaptive_context(request,gate,preflight=True)
+        confirmed=[adaptive_context_plan(r,gate.context_proof) for r in requests]
+        if gate.session_capacity!=expected or confirmed!=plans:
+            gate.pause_context_budget()
+    return None
 
 
 def summarize_adaptive_split(chunk, plan, trace, gate, *, current):
@@ -305,6 +342,7 @@ class LocalSessionGuard:
         self.context_proof=None
         self.context_proof_checked=False
         self.session_capacity=None
+        self.context_limit=None
 
     def check(self, phase):
         with self.mutex:
@@ -768,7 +806,22 @@ def startup_stage(gate, phase, *, check_before=True):
             gate.report(phase,"done")
 
 
-def wait_for_loopback_bind(port, gate, *, sleep=time.sleep):
+def strict_server_context(gate, expected=None):
+    """Resolve the strict reservation without a legacy startup fallback."""
+    if gate is None:return 4096
+    if gate.context_limit is None and expected is None:return 4096
+    with gate.mutex:
+        reserved=gate.session_capacity
+        try:current=gate.context_proof is not None and gate.context_proof.current()
+        except (AttributeError,OSError,ValueError,TypeError):current=False
+        if (gate.context_limit!=2048 or not gate.adaptive_context or not current or reserved not in (
+                (1024,ADAPTIVE_BATCH),(2048,ADAPTIVE_BATCH)) or gate.session_capacity!=reserved
+                or expected is not None and reserved[0]!=expected):
+            gate.pause_context_budget()
+        return reserved[0]
+
+
+def wait_for_loopback_bind(port, gate, *, sleep=time.sleep, strict_context=None):
     """Test the exact local endpoint without listening, reuse or connecting."""
     # A single guarded round has at most 20 sleeps of .4 seconds (8 seconds
     # sleep budget), plus bounded socket/probe time under the existing session
@@ -780,6 +833,7 @@ def wait_for_loopback_bind(port, gate, *, sleep=time.sleep):
         with candidate:
             if gate is not None:
                 gate.check("model_bind")
+                if strict_context is not None:strict_server_context(gate,strict_context)
                 gate.last_stage = "model_bind"
             try:
                 candidate.bind(("127.0.0.1",port))
@@ -816,13 +870,22 @@ def model():
     mh = HERE/"model-home"
     with startup_stage(gate,"model_home"):
         mh.mkdir(mode=0o700,exist_ok=True)
+    strict=gate is not None and gate.context_limit is not None
+    context=strict_server_context(gate)
     env = {"PATH":"/usr/local/bin:/usr/bin:/bin","HOME":str(mh),
            "OLLAMA_MODELS":str(modeldir),"OLLAMA_HOST":f"127.0.0.1:{PORT}",
            "OLLAMA_NO_CLOUD":"1","OLLAMA_MAX_LOADED_MODELS":"1","OLLAMA_NUM_PARALLEL":"1",
-           "OLLAMA_KEEP_ALIVE":"2m","OLLAMA_CONTEXT_LENGTH":"4096"}
+           "OLLAMA_KEEP_ALIVE":"2m","OLLAMA_CONTEXT_LENGTH":str(context)}
     # Prepare all paths/env and check the guard before the final bind. Do not
     # add a resource probe or other slow operation between close and spawn.
-    wait_for_loopback_bind(PORT,gate)
+    if strict:
+        # Revalidate on every actual bind attempt (including a delayed retry).
+        # Once the successful socket closes, only a synchronous reservation
+        # equality check may intervene before spawn, not another slow probe.
+        wait_for_loopback_bind(PORT,gate,strict_context=context)
+        if gate.context_limit!=2048 or not gate.adaptive_context or gate.session_capacity!=(context,ADAPTIVE_BATCH):
+            gate.pause_context_budget()
+    else:wait_for_loopback_bind(PORT,gate)
     with startup_stage(gate,"model_spawn",check_before=False):
         proc = subprocess.Popen([str(SETTING["ollama"]),"serve"],env=env,stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,start_new_session=gate is not None)
@@ -945,6 +1008,13 @@ def apply_adaptive_context(request,gate,*,preflight=False):
         batch=ADAPTIVE_BATCH if plan["reason"]=="fit" else None
         context=plan["context"]
         with gate.mutex:
+            if gate.context_limit is not None:
+                if (gate.context_limit!=2048 or plan["reason"]!="fit" or context is None
+                        or context>gate.context_limit or batch!=ADAPTIVE_BATCH
+                        or gate.session_capacity is not None and (
+                            gate.session_capacity[0]>gate.context_limit or gate.session_capacity[1]!=ADAPTIVE_BATCH)):
+                    gate.report("context_budget","strict_context_held",reason="unproven_or_over_cap")
+                    gate.pause_context_budget()
             if context is not None:
                 proposed=(context,batch)
                 if gate.session_capacity is None:
@@ -1255,9 +1325,10 @@ def main():
     ap.add_argument("--source-extractive",action="store_true",help="Local source index only; no model request or model receipt overwrite.")
     ap.add_argument("--adaptive-context",action="store_true",help="Opt-in pinned full-prompt context budget; guarded sessions only.")
     ap.add_argument("--adaptive-split",action="store_true",help="Opt-in exact bounded over-budget parent splitting; adaptive guarded sessions only.")
+    ap.add_argument("--adaptive-split-2048",action="store_true",help="Hard 2048 cap; requires guarded adaptive split, no legacy fallback.")
     args=ap.parse_args()
     if args.source_extractive:
-        if args.guard_local_session or args.max_new_chunks is not None or args.adaptive_context or args.adaptive_split:ap.error("source extractive mode does not use model options")
+        if args.guard_local_session or args.max_new_chunks is not None or args.adaptive_context or args.adaptive_split or args.adaptive_split_2048:ap.error("source extractive mode does not use model options")
         print(json.dumps(generate_source_extractive(args.max_notes)),flush=True)
         return
     if args.guard_local_session and args.max_new_chunks is None:
@@ -1266,8 +1337,12 @@ def main():
         ap.error("--adaptive-context requires --guard-local-session")
     if args.adaptive_split and not args.adaptive_context:
         ap.error("--adaptive-split requires --adaptive-context")
+    if args.adaptive_split_2048 and not args.adaptive_split:
+        ap.error("--adaptive-split-2048 requires --adaptive-split")
     gate=LocalSessionGuard(seconds=args.max_session_seconds) if args.guard_local_session else None
-    if gate is not None:gate.adaptive_context=args.adaptive_context
+    if gate is not None:
+        gate.adaptive_context=args.adaptive_context
+        if args.adaptive_split_2048:gate.context_limit=2048
     with (HERE/"generate.lock").open("a") as scope:
         fcntl.flock(scope,fcntl.LOCK_EX|fcntl.LOCK_NB)
         model_cache=HERE/"ready"; model_cache.mkdir(mode=0o700,exist_ok=True)
@@ -1323,7 +1398,8 @@ def main():
                         gate.context_proof=gate.run("adaptive_context_proof",lambda:prove_adaptive_context_backend(SETTING))
                         gate.context_proof_checked=True
                         gate.report("adaptive_context_proof","verified" if gate.context_proof is not None else "unverified")
-                    split=adaptive_split_plan(chunk,gate.context_proof) if args.adaptive_split else None
+                    split=prepare_strict_parent(chunk,gate) if args.adaptive_split_2048 else (
+                        adaptive_split_plan(chunk,gate.context_proof) if args.adaptive_split else None)
                     def current():
                         try:return safe_source(slug,item)==raw
                         except (OSError,ValueError,KeyError,TypeError):return False
@@ -1332,10 +1408,12 @@ def main():
                             gate.report("context_budget","adaptive_split_held",reason="split_source_changed")
                             gate.pause_context_budget()
                         prepare_adaptive_split(chunk,split,gate)
-                    elif gate is not None and gate.adaptive_context:
+                    elif gate is not None and gate.adaptive_context and not args.adaptive_split_2048:
                         planned,_=summary_request(chunk,0)
                         apply_adaptive_context(planned,gate,preflight=True)
                     if not started:
+                        if args.adaptive_split_2048:
+                            strict_server_context(gate)
                         try:
                             if gate is not None:
                                 gate.run("server_ready",lambda:local.enter_context(model()))

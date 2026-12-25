@@ -160,6 +160,20 @@ occurs without the explicit flag, and no previous source or checkpoint
 identity is replaced. A future separately reviewed child-receipt schema
 would be needed if the existing aggregate evidence cap proves insufficient.
 
+An additional explicit `--adaptive-split-2048` flag requires the guarded
+adaptive split route. It imposes a hard 2048 context ceiling on all actual
+requests, including evidence-ID fallback, and requires both full rendered
+prompt bounds before startup. A parent that would fit 4096 but not 2048
+is eligible for the same bounded, exact ordered split. The local server startup
+also receives the exact reserved 1024 or 2048 context, revalidated immediately
+before each bind attempt; ordinary startup keeps its prior 4096 setting. Unknown backend,
+unsupported prompt, over-cap child, more than four children or stale/smaller
+reserved capacity holds without dispatch. The original aggregate cap and
+atomic parent checkpoint are unchanged. This can require more native
+requests or prevent a parent from completing; it is not a promise that
+all current source fragments fit. Default and existing 4096-cap behavior are
+unchanged when the flag is absent.
+
 Only synthetic request tests and hash/metadata evidence are provided here;
 the optional resource savings and real-model output quality still require
 an independently authorized guarded trial, before enabling this route for
