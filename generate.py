@@ -221,6 +221,7 @@ class LocalSessionGuard:
         self.adaptive_context=False
         self.context_proof=None
         self.context_proof_checked=False
+        self.session_capacity=None
 
     def check(self, phase):
         with self.mutex:
@@ -790,12 +791,28 @@ def apply_adaptive_context(request,gate,*,preflight=False):
         gate.check("context_budget")
         plan=adaptive_context_plan(request,gate.context_proof)
         batch=ADAPTIVE_BATCH if plan["reason"]=="fit" else None
-        if not preflight or plan["context"] is None:
-            gate.report(gate.last_stage,"adaptive_context_plan",**plan,batch=batch)
-        if plan["context"] is None:gate.pause_context_budget()
-        if not preflight:
-            request["options"]["num_ctx"]=plan["context"]
-            if batch is not None:request["options"]["num_batch"]=batch
+        context=plan["context"]
+        with gate.mutex:
+            if context is not None:
+                proposed=(context,batch)
+                if gate.session_capacity is None:
+                    # Reserve the first tier at preflight, before server start.
+                    gate.session_capacity=proposed
+                else:
+                    held_context,held_batch=gate.session_capacity
+                    if batch!=held_batch or context>held_context:
+                        # A stale/unsupported proof or larger prompt cannot
+                        # change the already reserved runner configuration.
+                        plan=dict(plan,reason="session_capacity_changed")
+                        context=None
+                    else:
+                        context=held_context
+            if not preflight or context is None:
+                gate.report(gate.last_stage,"adaptive_context_plan",**plan,batch=batch,session_context=context)
+            if context is None:gate.pause_context_budget()
+            if not preflight:
+                request["options"]["num_ctx"]=context
+                if batch is not None:request["options"]["num_batch"]=batch
 
 
 def infer(chunk, mode=0):

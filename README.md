@@ -137,6 +137,15 @@ unsupported prompt does not receive the batch option. Actual installed
 runtime forwarding, resource savings and semantic quality are not yet
 demonstrated by this source-only change.
 
+Within one guarded session, reserve the first proven context and batch at
+preflight before server startup. Later requests, including evidence-ID
+fallback, may reuse that same capacity only when their complete prompt fits
+and the proof remains current; a larger tier, changed proof or invalid budget
+pauses without discarding the verified prefix. No blanket selection of 4096
+or model reload is requested. An unverified first request keeps the old
+4096/default batch behavior, but cannot switch to a different runtime option
+set within the same session.
+
 Only synthetic request tests and hash/metadata evidence are provided here;
 the optional resource savings and real-model output quality still require
 an independently authorized guarded trial, before enabling this route for

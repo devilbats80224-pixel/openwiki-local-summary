@@ -34,7 +34,7 @@ class TestAdaptiveContext(unittest.TestCase):
     def test_exact_existing_synthetic_prompt_budgets(self):
         self.assertEqual(self.call(self.sample,0), [])
         self.assertEqual(self.call(self.sample,1), [])
-        self.assertEqual([x["options"]["num_ctx"] for x in self.sent],[2048,1024])
+        self.assertEqual([x["options"]["num_ctx"] for x in self.sent],[2048,2048])
         self.assertEqual([x["options"]["num_predict"] for x in self.sent],[430,430])
         self.assertEqual([x["options"].get("num_batch") for x in self.sent],[128,128])
         plan=self.gen["adaptive_context_plan"]
@@ -110,9 +110,43 @@ class TestAdaptiveContext(unittest.TestCase):
             self.assertEqual(without_capacity,original)
             # An unsupported prompt role is not a proven fit.
             original["messages"][1]["role"]="assistant"
-            self.gen["apply_adaptive_context"](original,self.gate)
+            fresh=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            fresh.adaptive_context=True;fresh.context_proof=self.gate.context_proof
+            self.gen["apply_adaptive_context"](original,fresh)
             self.assertEqual(original["options"],{"num_ctx":4096,"num_predict":430,"temperature":0 if mode==0 else .1})
             self.assertEqual(candidates,self.gen["summary_request"](self.sample,mode)[1])
+
+    def test_stable_context_refuses_larger_or_stale_before_transport(self):
+        self.assertEqual(self.call(self.sample,1),[])
+        self.assertEqual(self.sent[-1]["options"]["num_ctx"],1024)
+        for change in ("larger","stale","unsupported"):
+            gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+            gate.adaptive_context=True
+            gate.context_proof=SimpleNamespace(current=lambda:True)
+            self.gate=gate; self.sent.clear()
+            self.call(self.sample,1)
+            original=len(self.sent)
+            if change=="stale":gate.context_proof=SimpleNamespace(current=lambda:False)
+            with self.assertRaises(self.gen["LocalSessionPaused"]):
+                if change=="unsupported":
+                    request,_=self.gen["summary_request"](self.sample,1)
+                    request["messages"][1]["role"]="assistant"
+                    self.gen["apply_adaptive_context"](request,gate)
+                elif change=="larger":self.call(self.sample,0)
+                else:self.call(self.sample,1)
+            self.assertEqual(len(self.sent),original)
+            self.assertEqual(gate.reason,"context_budget")
+
+    def test_preflight_locks_initial_capacity_before_model(self):
+        request,_=self.gen["summary_request"](self.sample,1)
+        original=json.loads(json.dumps(request))
+        self.gen["apply_adaptive_context"](request,self.gate,preflight=True)
+        self.assertEqual(request,original)
+        self.call(self.sample,1)
+        self.assertEqual(self.sent[-1]["options"]["num_ctx"],1024)
+        with self.assertRaises(self.gen["LocalSessionPaused"]):
+            self.call(self.sample,0)
+        self.assertEqual(len(self.sent),1)
 
     def test_default_request_unchanged(self):
         self.gate.adaptive_context=False
@@ -168,6 +202,27 @@ class TestAdaptiveContext(unittest.TestCase):
         self.assertEqual(len(saved["fragments"]),1)
         self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
         self.assertEqual(self.sent,[])
+        self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+
+    def test_larger_tier_pause_preserves_exact_prefix_and_order(self):
+        first="## 合成一\n原始來源保持不變。\n"
+        second="## 合成二\n"+"中"*280
+        text=first+second
+        item=dict(self.note,sha256=hashlib.sha256(text.encode()).hexdigest())
+        directory=self.state/"fragment-progress";directory.mkdir()
+        seen=[]
+        def compute(chunk,trace):
+            seen.append(chunk)
+            request,_=self.gen["summary_request"](chunk,1)
+            self.gen["apply_adaptive_context"](request,self.gate)
+            self.assertEqual(request["options"]["num_ctx"],1024)
+            return [{"summary":"合成測試已完成。","evidence":"原始來源保持不變。"}]
+        with self.assertRaises(self.gen["LocalSessionPaused"]):
+            self.gen["collect_verified_fragments"](directory,self.slug,item,text,{},compute=compute)
+        saved=json.loads((directory/(self.slug+".json")).read_bytes())
+        self.assertEqual(seen,[first,second])
+        self.assertEqual(len(saved["fragments"]),1)
+        self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
         self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
 
     def test_adaptive_context_requires_explicit_guard(self):
