@@ -225,6 +225,174 @@ class TestAdaptiveContext(unittest.TestCase):
         self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
         self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
 
+    def split_case(self,count):
+        n,offset={2:(1200,0),3:(2100,-95),4:(2300,0)}[count]
+        cut=n//2+offset
+        return "甲"*cut+"\n"+"乙"*(n-cut)
+
+    def test_bounded_split_exact_two_three_four_children_full_source(self):
+        for count in (2,3,4):
+            with self.subTest(count=count):
+                self.gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+                self.gate.adaptive_context=True
+                self.gate.context_proof=SimpleNamespace(current=lambda:True)
+                chunk=self.split_case(count)
+                plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof)
+                self.assertEqual(len(plan),count)
+                self.assertEqual("".join(p for p,_ in plan),chunk)
+                self.assertEqual(b"".join(p.encode() for p,_ in plan),chunk.encode())
+                self.assertEqual(max(n for _,n in plan),4096)
+                sent=[]
+                def exact(piece,mode):
+                    request,_=self.gen["summary_request"](piece,mode)
+                    original=json.loads(json.dumps(request))
+                    self.gen["apply_adaptive_context"](request,self.gate)
+                    self.assertEqual(request["messages"],original["messages"])
+                    self.assertEqual(request["format"],original["format"])
+                    self.assertEqual(request["options"]["num_predict"],430)
+                    self.assertEqual(request["options"]["num_ctx"],4096)
+                    self.assertEqual(request["options"]["num_batch"],128)
+                    sent.append(piece)
+                    return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+                trace={"calls":0}
+                with patch.dict(self.globals,{"infer":exact}):
+                    result=self.gen["summarize_adaptive_split"](chunk,plan,trace,self.gate,current=lambda:True)
+                self.assertEqual(sent,[p for p,_ in plan])
+                self.assertEqual(len(result),count)
+                self.assertEqual(trace["calls"],count)
+                self.assertTrue(self.gen["verified_fragment_items"](result,chunk))
+
+    def test_split_failure_stale_and_fact_cap_never_persist_parent(self):
+        for failure in ("middle","stale","over_cap","bad_plan"):
+            with self.subTest(failure=failure):
+                self.gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+                self.gate.adaptive_context=True
+                self.gate.context_proof=SimpleNamespace(current=lambda:True)
+                first="## 合成一\n原始來源保持不變。\n"
+                chunk="## 合成二\n"+self.split_case(4)
+                text=first+chunk
+                item=dict(self.note,sha256=hashlib.sha256(text.encode()).hexdigest())
+                directory=self.state/("fragments-"+failure);directory.mkdir()
+                plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof)
+                self.assertEqual(len(plan),4)
+                seen=[]
+                def fake(piece,mode):
+                    seen.append((piece,mode))
+                    if failure=="middle" and piece==plan[1][0]:return []
+                    rows=[{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+                    if failure=="over_cap":rows*=3
+                    return rows
+                def current():return failure!="stale" or len(seen)<2
+                def compute(piece,trace):
+                    if piece==first:return [{"summary":"第一段已核對。","evidence":"原始來源保持不變。"}]
+                    self.assertEqual(piece,chunk)
+                    proposed=plan if failure!="bad_plan" else tuple(reversed(plan))
+                    return self.gen["summarize_adaptive_split"](piece,proposed,trace,self.gate,current=current)
+                with patch.dict(self.globals,{"infer":fake}),self.assertRaises(self.gen["LocalSessionPaused"]):
+                    self.gen["collect_verified_fragments"](directory,self.slug,item,text,{"calls":0},compute=compute)
+                saved=json.loads((directory/(self.slug+".json")).read_bytes())
+                self.assertEqual(len(saved["fragments"]),1)
+                self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(first.encode()).hexdigest())
+                self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+                self.assertEqual(self.gate.reason,"context_budget")
+                if failure=="bad_plan":self.assertEqual(seen,[])
+                if failure=="stale":self.assertEqual(len(seen),2)
+                if failure=="over_cap":self.assertEqual(len(seen),3)
+                if failure=="middle":self.assertEqual(len(seen),3)
+
+    def test_split_preflight_never_reserves_unverified_legacy_capacity(self):
+        chunk=self.split_case(2)
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof)
+        calls=[]
+        counting=SimpleNamespace(current=lambda:(calls.append(True) or True))
+        self.assertEqual(self.gen["adaptive_split_plan"](chunk,counting),plan)
+        replanning=len(calls)
+        for change in ("selection","apply","after_apply"):
+            with self.subTest(change=change):
+                gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
+                gate.adaptive_context=True
+                budget=replanning+{"selection":0,"apply":1,"after_apply":2}[change]
+                probes=[]
+                gate.context_proof=SimpleNamespace(current=lambda:(probes.append(True) or len(probes)<=budget))
+                with self.assertRaises(self.gen["LocalSessionPaused"]):
+                    self.gen["prepare_adaptive_split"](chunk,plan,gate)
+                self.assertEqual(gate.reason,"context_budget")
+                self.assertGreater(len(probes),budget)
+
+    def test_split_main_stale_preflight_refuses_model_start(self):
+        chunk=self.split_case(2);raw=chunk.encode()
+        item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        count=[]
+        self.assertIsNotNone(self.gen["adaptive_split_plan"](chunk,SimpleNamespace(current=lambda:(count.append(True) or True))))
+        for selection_calls in (0,1,2):
+            probes=[];budget=2*len(count)+selection_calls
+            proof=SimpleNamespace(current=lambda:(probes.append(True) or len(probes)<=budget))
+            def no_model():self.fail("stale split proof started model")
+            with patch.dict(self.globals,{"model":no_model,
+                    "prove_adaptive_context_backend":lambda setting:proof,
+                    "host_pressure":lambda:(1,0)}):
+                with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split"]),redirect_stdout(io.StringIO()):
+                    self.gen["main"]()
+            result=json.loads((self.state/"generation-status.json").read_bytes())
+            self.assertEqual(result["resource_pause"],"context_budget")
+            self.assertEqual(result["calls"],0);self.assertEqual(result["failed"],0)
+            self.assertFalse((self.state/"ready"/(self.slug+".json")).exists())
+            self.assertFalse((self.state/"fragment-progress"/(self.slug+".json")).exists())
+
+    def test_opt_in_split_main_preflight_before_start_and_atomic_original_parent(self):
+        from contextlib import contextmanager
+        raw=self.split_case(2).encode()
+        item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        events=[]
+        @contextmanager
+        def fake_model():
+            gate=self.globals["ACTIVE_GATE"]
+            self.assertEqual(gate.session_capacity,(4096,128))
+            events.append("start")
+            yield
+            events.append("stop")
+        def fake_infer(piece,mode):
+            gate=self.globals["ACTIVE_GATE"]
+            request,_=self.gen["summary_request"](piece,mode)
+            self.gen["apply_adaptive_context"](request,gate)
+            self.assertEqual(request["options"]["num_ctx"],4096)
+            self.assertEqual(request["options"]["num_batch"],128)
+            events.append("child")
+            self.assertFalse((self.state/"fragment-progress"/(self.slug+".json")).exists())
+            return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+        with patch.dict(self.globals,{"model":fake_model,"infer":fake_infer,
+                "prove_adaptive_context_backend":lambda setting:self.gate.context_proof,
+                "host_pressure":lambda:(1,0)}):
+            with patch("sys.argv",["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split"]),redirect_stdout(io.StringIO()):
+                self.gen["main"]()
+        self.assertEqual(events,["start","child","child","stop"])
+        status=json.loads((self.state/"generation-status.json").read_bytes())
+        self.assertEqual(status["updated"],1);self.assertEqual(status["calls"],2)
+        self.assertEqual(status["failed"],0);self.assertEqual(status["pending_after"],0)
+        self.assertEqual(status["fragments_checked"],1)
+        saved=json.loads((self.state/"fragment-progress"/(self.slug+".json")).read_bytes())
+        self.assertEqual(len(saved["fragments"]),1)
+        self.assertEqual(saved["fragments"][0]["hash"],hashlib.sha256(raw).hexdigest())
+        self.assertEqual(len(saved["fragments"][0]["items"]),2)
+        ready=json.loads((self.state/"ready"/(self.slug+".json")).read_bytes())
+        self.assertEqual(ready["source_sha"],item["sha256"])
+        self.assertEqual((self.src/item["path"]).read_bytes(),raw)
+
+    def test_split_requires_explicit_adaptive_and_guard(self):
+        for args in (["generate.py","--adaptive-split"],["generate.py","--source-extractive","--adaptive-split"]):
+            with patch("sys.argv",args),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                self.gen["main"]()
+        p=self.gate.context_proof
+        self.assertIsNone(self.gen["adaptive_split_plan"](self.split_case(2),None))
+        self.assertIsNone(self.gen["adaptive_split_plan"]("中"*5000,p))
+        self.assertIsNone(self.gen["adaptive_split_plan"]("invalid\ud800",p))
+
     def test_adaptive_context_requires_explicit_guard(self):
         for args in (["generate.py","--adaptive-context"],["generate.py","--source-extractive","--adaptive-context"]):
             with patch("sys.argv",args),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):

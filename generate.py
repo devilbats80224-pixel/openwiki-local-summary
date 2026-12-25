@@ -195,6 +195,89 @@ def adaptive_context_plan(request, proof):
                 prompt_bytes=len(prompt),token_upper=upper)
 
 
+def adaptive_split_plan(chunk, proof):
+    """At most four exact ordered children, never change a source byte."""
+    request,_=summary_request(chunk,0)
+    parent=adaptive_context_plan(request,proof)
+    if parent["reason"]!="over_budget":return None
+    def partition(piece,depth):
+        requests=[summary_request(piece,mode)[0] for mode in (0,1)]
+        plans=[adaptive_context_plan(r,proof) if r is not None else None for r in requests]
+        if all(p is not None and p["reason"]=="fit" for p in plans):
+            return [(piece,max(p["context"] for p in plans))]
+        if depth>=2 or any(p is None or p["reason"] not in ("fit","over_budget") for p in plans):return []
+        mid=len(piece)//2
+        nl=piece.rfind("\n",max(1,mid-100),min(len(piece)-1,mid+101))
+        cut=nl+1 if nl>=0 else mid
+        if not 0<cut<len(piece) or not piece[:cut].strip() or not piece[cut:].strip():return []
+        left=partition(piece[:cut],depth+1);right=partition(piece[cut:],depth+1)
+        return left+right if left and right else []
+    parts=partition(chunk,0)
+    if not 2<=len(parts)<=4 or "".join(p for p,_ in parts)!=chunk:return None
+    return tuple(parts)
+
+
+def prepare_adaptive_split(chunk, plan, gate):
+    """Reserve a common proven tier before the first child or server start."""
+    if plan is None or adaptive_split_plan(chunk,gate.context_proof)!=plan:
+        gate.pause_context_budget()
+    capacity=max(n for _,n in plan)
+    # Select a real complete request which independently proves the common
+    # tier. Never fabricate a capacity request or omit a smaller child.
+    for piece,n in plan:
+        if n!=capacity:continue
+        for mode in (0,1):
+            request,_=summary_request(piece,mode)
+            selected=adaptive_context_plan(request,gate.context_proof)
+            if selected["reason"]!="fit":
+                # A legacy/unverified 4096 fallback is not a split proof.
+                gate.pause_context_budget()
+            if selected["context"]==capacity:
+                with gate.mutex:
+                    expected=gate.session_capacity or (capacity,ADAPTIVE_BATCH)
+                    if expected[0]<capacity or expected[1]!=ADAPTIVE_BATCH:
+                        gate.pause_context_budget()
+                    apply_adaptive_context(request,gate,preflight=True)
+                    confirmed=adaptive_context_plan(request,gate.context_proof)
+                    if (gate.session_capacity!=expected or confirmed["reason"]!="fit"
+                            or confirmed["context"]!=capacity):
+                        gate.pause_context_budget()
+                    gate.report("context_budget","adaptive_split_plan",pieces=len(plan),session_context=gate.session_capacity[0])
+                    return
+    gate.pause_context_budget()
+
+
+def summarize_adaptive_split(chunk, plan, trace, gate, *, current):
+    """All children independently verified; publish only the original parent."""
+    def hold(reason):
+        gate.report("context_budget","adaptive_split_held",reason=reason)
+        gate.pause_context_budget()
+    def check_current():
+        gate.check("context_budget")
+        if not current():hold("split_source_changed")
+    check_current()
+    prepare_adaptive_split(chunk,plan,gate)
+    out=[]
+    for piece,_ in plan:
+        check_current()
+        found=[]
+        for mode in (0,1):
+            def request():
+                trace["calls"]+=1
+                return infer(piece,mode)
+            try:found=gate.run("split_inference" if mode==0 else "split_id_fallback",request)
+            except (json.JSONDecodeError,InvalidSummaryReply):found=[]
+            check_current()
+            if verified_fragment_items(found,piece):break
+            found=[]
+        if not found:hold("split_child_unverified")
+        out.extend(found)
+        if len(out)>6:hold("split_fact_cap")
+    check_current()
+    if not verified_fragment_items(out,chunk):hold("split_parent_unverified")
+    return out
+
+
 def host_pressure():
     """Normal macOS level plus cumulative swapouts; unreadable is not safe."""
     pressure=subprocess.check_output(
@@ -1102,15 +1185,18 @@ def main():
     ap.add_argument("--max-session-seconds",type=int,choices=range(15,301),default=120)
     ap.add_argument("--source-extractive",action="store_true",help="Local source index only; no model request or model receipt overwrite.")
     ap.add_argument("--adaptive-context",action="store_true",help="Opt-in pinned full-prompt context budget; guarded sessions only.")
+    ap.add_argument("--adaptive-split",action="store_true",help="Opt-in exact bounded over-budget parent splitting; adaptive guarded sessions only.")
     args=ap.parse_args()
     if args.source_extractive:
-        if args.guard_local_session or args.max_new_chunks is not None or args.adaptive_context:ap.error("source extractive mode does not use model options")
+        if args.guard_local_session or args.max_new_chunks is not None or args.adaptive_context or args.adaptive_split:ap.error("source extractive mode does not use model options")
         print(json.dumps(generate_source_extractive(args.max_notes)),flush=True)
         return
     if args.guard_local_session and args.max_new_chunks is None:
         ap.error("--guard-local-session requires an explicit --max-new-chunks")
     if args.adaptive_context and not args.guard_local_session:
         ap.error("--adaptive-context requires --guard-local-session")
+    if args.adaptive_split and not args.adaptive_context:
+        ap.error("--adaptive-split requires --adaptive-context")
     gate=LocalSessionGuard(seconds=args.max_session_seconds) if args.guard_local_session else None
     if gate is not None:gate.adaptive_context=args.adaptive_context
     with (HERE/"generate.lock").open("a") as scope:
@@ -1164,14 +1250,23 @@ def main():
                     if startup_error is not None:
                         raise startup_error
                     if gate is not None:gate.check("chunk")
+                    if gate is not None and gate.adaptive_context and not gate.context_proof_checked:
+                        gate.context_proof=gate.run("adaptive_context_proof",lambda:prove_adaptive_context_backend(SETTING))
+                        gate.context_proof_checked=True
+                        gate.report("adaptive_context_proof","verified" if gate.context_proof is not None else "unverified")
+                    split=adaptive_split_plan(chunk,gate.context_proof) if args.adaptive_split else None
+                    def current():
+                        try:return safe_source(slug,item)==raw
+                        except (OSError,ValueError,KeyError,TypeError):return False
+                    if split is not None:
+                        if not current():
+                            gate.report("context_budget","adaptive_split_held",reason="split_source_changed")
+                            gate.pause_context_budget()
+                        prepare_adaptive_split(chunk,split,gate)
+                    elif gate is not None and gate.adaptive_context:
+                        planned,_=summary_request(chunk,0)
+                        apply_adaptive_context(planned,gate,preflight=True)
                     if not started:
-                        if gate is not None and gate.adaptive_context and not gate.context_proof_checked:
-                            gate.context_proof=gate.run("adaptive_context_proof",lambda:prove_adaptive_context_backend(SETTING))
-                            gate.context_proof_checked=True
-                            gate.report("adaptive_context_proof","verified" if gate.context_proof is not None else "unverified")
-                        if gate is not None and gate.adaptive_context:
-                            planned,_=summary_request(chunk,0)
-                            apply_adaptive_context(planned,gate,preflight=True)
                         try:
                             if gate is not None:
                                 gate.run("server_ready",lambda:local.enter_context(model()))
@@ -1181,6 +1276,7 @@ def main():
                             startup_error = exc
                             raise
                         started = True
+                    if split is not None:return summarize_adaptive_split(chunk,split,trace,gate,current=current)
                     return summarize_chunk(chunk, trace)
 
                 for slug,item,raw,dest in targets:

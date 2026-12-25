@@ -146,6 +146,20 @@ or model reload is requested. An unverified first request keeps the old
 4096/default batch behavior, but cannot switch to a different runtime option
 set within the same session.
 
+A separate explicit `--adaptive-split` flag requires this guarded adaptive
+mode. Only a proven over-budget original fragment is split at deterministic
+newline/character boundaries, up to four nonempty children. Preflight
+requires exact ordered reconstruction of all original UTF-8 bytes, complete
+child mode-0 and evidence-ID prompt budgets, and one common proven tier before
+starting the model. Each child's literal evidence is checked independently;
+the original fragment hash/checkpoint is advanced only when every child
+succeeds and the combined existing one-to-six fact limit holds. An unverified
+child, source drift, over-cap result or changed capacity pauses without
+persisting partial child results or dropping facts. No automatic source split
+occurs without the explicit flag, and no previous source or checkpoint
+identity is replaced. A future separately reviewed child-receipt schema
+would be needed if the existing aggregate evidence cap proves insufficient.
+
 Only synthetic request tests and hash/metadata evidence are provided here;
 the optional resource savings and real-model output quality still require
 an independently authorized guarded trial, before enabling this route for
