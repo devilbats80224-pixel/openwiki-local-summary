@@ -604,3 +604,167 @@ class TestAdaptiveContext(unittest.TestCase):
         for args in (["generate.py","--adaptive-context"],["generate.py","--source-extractive","--adaptive-context"]):
             with patch("sys.argv",args),redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
                 self.gen["main"]()
+
+    def test_strict_byte_split_actual_shape_and_separate_durable_children(self):
+        # Synthetic multibyte parent exceeds four proven 2048 child budgets.
+        raw=("甲"*945+"\n"+"乙"*945).encode()
+        chunk=raw.decode()
+        item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof,limit=2048)
+        self.assertEqual(len(plan),6)
+        self.assertEqual("".join(p for p,_ in plan).encode(),raw)
+        for piece,n in plan:
+            self.assertLessEqual(n,2048)
+            for mode in (0,1):
+                request,_=self.gen["summary_request"](piece,mode)
+                self.assertEqual(self.gen["adaptive_context_plan"](request,self.gate.context_proof)["context"],2048)
+        (self.src/item["path"]).write_bytes(raw)
+        (self.mirror/item["source"]).write_bytes(raw)
+        (self.mirror/"sources/index.json").write_text(json.dumps({self.slug:item}))
+        from contextlib import contextmanager
+        events=[]
+        @contextmanager
+        def fake_model():
+            events.append("start")
+            try:yield
+            finally:events.append("stop")
+        def fake_infer(piece,mode):
+            self.assertEqual(mode,0)
+            events.append(hashlib.sha256(piece.encode()).hexdigest())
+            request,_=self.gen["summary_request"](piece,mode)
+            gate=self.globals["ACTIVE_GATE"]
+            self.gen["apply_adaptive_context"](request,gate)
+            self.assertLessEqual(request["options"]["num_ctx"],2048)
+            return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+        cli=["generate.py","--guard-local-session","--max-new-chunks","1","--adaptive-context","--adaptive-split","--adaptive-split-2048"]
+        with patch.dict(self.globals,{"model":fake_model,"infer":fake_infer,
+            "prove_adaptive_context_backend":lambda setting:self.gate.context_proof,"host_pressure":lambda:(1,0)}):
+            with patch("sys.argv",cli),redirect_stdout(io.StringIO()):
+                for i in range(6):
+                    self.gen["main"]()
+                    status=json.loads((self.state/"generation-status.json").read_bytes())
+                    self.assertEqual(status["calls"],1)
+                    self.assertEqual(status["split_children_checked"],1)
+                    self.assertEqual(status.get("resource_pause"),"split_child_checkpoint" if i<5 else None)
+                    self.assertEqual(status["updated"],int(i==5))
+                    self.assertEqual(len(self.pub["canonical_ready"]({self.slug:item})),int(i==5))
+                self.gen["main"]()
+        self.assertEqual(events,[v for piece,_ in plan for v in ("start",hashlib.sha256(piece.encode()).hexdigest(),"stop")])
+        self.assertEqual((self.src/item["path"]).read_bytes(),raw)
+        result=json.loads((self.state/"fragment-progress"/(self.slug+".json")).read_bytes())
+        self.assertEqual(len(result["fragments"]),1)
+        self.assertEqual(result["fragments"][0]["hash"],item["sha256"])
+
+    def test_strict_final_child_latches_session_across_parents_and_notes(self):
+        from contextlib import contextmanager
+        strict="## 合成一\n"+"甲"*945+"\n"+"乙"*945+"\n"
+        tail="## 合成二\n普通合成證據。\n"
+        plan=self.gen["adaptive_split_plan"](strict,self.gate.context_proof,limit=2048)
+        self.assertEqual(len(plan),6)
+        @contextmanager
+        def fake_model():
+            yield
+        seen=[]
+        def fake_infer(piece,mode):
+            seen.append(piece)
+            return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+        cli=["generate.py","--guard-local-session","--max-new-chunks","4","--max-notes","2","--adaptive-context","--adaptive-split","--adaptive-split-2048"]
+        for same_note in (True,False):
+            with self.subTest(same_note=same_note):
+                # Separate synthetic state, same real CLI path. The initial
+                # strict note is smaller than the distinct second note.
+                raw=(strict+tail if same_note else strict).encode()
+                self.assertEqual(list(self.gen["batches"](raw.decode())),[strict,tail] if same_note else [strict])
+                item=dict(self.note,sha256=hashlib.sha256(raw).hexdigest())
+                other_raw=(strict+tail).encode()
+                other_slug="abcdef1234567890"
+                other=dict(path="second.md",title="第二份合成測試",source=f"sources/{other_slug}.md",sha256=hashlib.sha256(other_raw).hexdigest())
+                (self.src/item["path"]).write_bytes(raw)
+                (self.mirror/item["source"]).write_bytes(raw)
+                (self.src/other["path"]).write_bytes(other_raw)
+                (self.mirror/other["source"]).write_bytes(other_raw)
+                entries={self.slug:item} if same_note else {self.slug:item,other_slug:other}
+                (self.mirror/"sources/index.json").write_text(json.dumps(entries))
+                # Both test cases use different note SHA; no current prefix is
+                # reused across scenarios.
+                seen.clear()
+                with patch.dict(self.globals,{"model":fake_model,"infer":fake_infer,
+                    "prove_adaptive_context_backend":lambda setting:self.gate.context_proof,"host_pressure":lambda:(1,0)}):
+                    with patch("sys.argv",cli),redirect_stdout(io.StringIO()):
+                        for _ in range(6):
+                            count=len(seen)
+                            self.gen["main"]()
+                            self.assertEqual(len(seen)-count,1)
+                        status=json.loads((self.state/"generation-status.json").read_bytes())
+                        self.assertEqual(status["calls"],1)
+                        self.assertEqual(status.get("resource_pause"),"split_child_checkpoint")
+                        self.assertEqual(status["updated"],0 if same_note else 1)
+                        self.assertEqual(seen,[piece for piece,_ in plan])
+                        if same_note:
+                            self.gen["main"]()
+                            self.assertEqual(seen[-1],tail)
+                            self.assertEqual(len(seen),7)
+
+    def test_strict_child_pending_mutation_before_rename_holds_old_prefix(self):
+        chunk="甲"*945+"\n"+"乙"*945
+        item=dict(self.note,sha256=hashlib.sha256(chunk.encode()).hexdigest())
+        directory=self.state/"tamper";directory.mkdir(mode=0o700)
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof,limit=2048)
+        self.assertEqual(len(plan),6)
+        def gate():
+            x=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0));x.adaptive_context=True;x.context_limit=2048;x.context_proof=self.gate.context_proof
+            return x
+        def invoke(current):
+            return self.gen["strict_child_progress"](directory,self.slug,item,0,chunk,plan,{"calls":0},gate(),current=current,start_model=lambda:None)
+        def fake(piece,mode):return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
+        with patch.dict(self.globals,{"infer":fake}):
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(lambda:True)
+            folder=directory/"strict-2048-children"
+            receipt=next(folder.glob("*.json"));before=receipt.read_bytes()
+            def mutate():
+                for pending in folder.glob("*.pending"):
+                    pending.write_bytes(b"{}")
+                return True
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(mutate)
+            self.assertEqual(receipt.read_bytes(),before)
+            self.assertEqual(next(folder.glob("*.pending")).read_bytes(),b"{}")
+
+    def test_strict_child_pending_recovery_drift_and_parent_cap_no_replay(self):
+        import os
+        chunk="甲"*945+"\n"+"乙"*945
+        item=dict(self.note,sha256=hashlib.sha256(chunk.encode()).hexdigest())
+        directory=self.state/"checkpoint";directory.mkdir(mode=0o700)
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof,limit=2048)
+        self.assertEqual(len(plan),6);seen=[];starts=[]
+        def gate():
+            x=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0));x.adaptive_context=True;x.context_limit=2048;x.context_proof=self.gate.context_proof
+            return x
+        def fake(piece,mode):
+            seen.append(piece);row={"summary":"合成測試內容。","evidence":piece.strip()[:8]}
+            return [row]*3
+        def invoke(g,trace,current=lambda:True):
+            return self.gen["strict_child_progress"](directory,self.slug,item,0,chunk,plan,trace,g,current=current,start_model=lambda:starts.append(True))
+        real_replace=os.replace
+        def interrupted(src,dst):
+            if str(src).endswith(".pending") and "strict-2048-children" in str(src):
+                raise self.gen["LocalSessionPaused"]("synthetic_interrupt")
+            return real_replace(src,dst)
+        with patch.dict(self.globals,{"infer":fake}):
+            with patch("os.replace",interrupted),self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
+            folder=directory/"strict-2048-children";self.assertEqual(len(list(folder.glob("*.pending"))),1)
+            trace={"calls":0}
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),trace)
+            self.assertEqual(trace["split_children_recovered"],1)
+            self.assertEqual(seen,[plan[0][0],plan[1][0]])
+            files=list(folder.glob("*.json"));self.assertEqual(len(files),1);before=files[0].read_bytes()
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0},current=lambda:False)
+            self.assertEqual(files[0].read_bytes(),before);self.assertEqual(len(seen),2)
+            # The third validated child exceeds existing total six facts;
+            # retain its evidence but never publish the parent or infer again.
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
+            self.assertEqual(len(seen),3)
+            self.assertEqual(len(json.loads(files[0].read_bytes())["prefix"]),3)
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
+            self.assertEqual(len(seen),3)
+            self.assertFalse((directory/(self.slug+".json")).exists())
+            self.assertEqual(self.pub["canonical_ready"]({self.slug:item}),{})
