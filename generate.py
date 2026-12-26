@@ -221,8 +221,50 @@ def adaptive_split_plan(chunk, proof, *, limit=4096):
         left=partition(piece[:cut],depth+1);right=partition(piece[cut:],depth+1)
         return left+right if left and right else []
     parts=partition(chunk,0)
-    if not 2<=len(parts)<=4 or "".join(p for p,_ in parts)!=chunk:return None
-    return tuple(parts)
+    if 2<=len(parts)<=4 and "".join(p for p,_ in parts)==chunk:return tuple(parts)
+    if limit!=2048:return None
+    return strict_byte_partition(chunk,proof)
+
+
+def strict_byte_partition(chunk, proof):
+    """Exact ordered <=6 children, with both existing prompt modes proven.
+    A six-child limit preserves the existing <=6 parent fact cap. No new
+    context tier, truncation or changed primary/fallback recipe."""
+    if not isinstance(chunk,str) or not 1<=len(chunk)<=2600:return None
+    blank,_=summary_request("",0)
+    template=render_pinned_context_prompt(blank)
+    if template is None:return None
+    byte_cap=2048-len(template)-2-ADAPTIVE_PREDICT-ADAPTIVE_SLACK
+    if byte_cap<=0:return None
+    try:
+        if len(chunk.encode("utf-8"))>6*byte_cap:return None
+    except UnicodeError:return None
+    out=[];at=0
+    while at<len(chunk) and len(out)<6:
+        end=at;total=0
+        while end<len(chunk):
+            n=len(chunk[end].encode("utf-8"))
+            if total+n>byte_cap:break
+            total+=n;end+=1
+        if end==at:return None
+        # Prefer a natural boundary among the last 64 chars of the maximum
+        # proven prefix, without sacrificing the global byte feasibility.
+        lower=max(at+1,end-64)
+        natural=[i for i in range(end,lower-1,-1)
+                 if i==len(chunk) or chunk[i-1] in "\n。！？；， "]
+        candidates=list(dict.fromkeys(natural+list(range(end,at,-1))))
+        chosen=None
+        for stop in candidates:
+            piece=chunk[at:stop]
+            if not piece.strip() or len(chunk[stop:].encode("utf-8"))>(5-len(out))*byte_cap:continue
+            requests=[summary_request(piece,m)[0] for m in (0,1)]
+            if any(r is None for r in requests):continue
+            plans=[adaptive_context_plan(r,proof) for r in requests]
+            if all(p["reason"]=="fit" and p["context"]<=2048 for p in plans):
+                chosen=(stop,piece,max(p["context"] for p in plans));break
+        if chosen is None:return None
+        at,piece,context=chosen;out.append((piece,context))
+    return tuple(out) if 2<=len(out)<=6 and at==len(chunk) and "".join(x[0] for x in out)==chunk else None
 
 
 def prepare_adaptive_split(chunk, plan, gate):
@@ -293,6 +335,7 @@ def summarize_adaptive_split(chunk, plan, trace, gate, *, current):
         gate.check("context_budget")
         if not current():hold("split_source_changed")
     check_current()
+    if len(plan)>4:hold("split_requires_checkpoint")
     prepare_adaptive_split(chunk,plan,gate)
     out=[]
     for piece,_ in plan:
@@ -313,6 +356,121 @@ def summarize_adaptive_split(chunk, plan, trace, gate, *, current):
     check_current()
     if not verified_fragment_items(out,chunk):hold("split_parent_unverified")
     return out
+
+
+def strict_child_progress(directory, slug, item, index, chunk, plan, trace, gate, *, current, start_model):
+    """One new verified child per guarded invocation, exact same parent.
+    Never publish a partial parent, never reset or overwrite a mismatching
+    receipt, and never turn the >4 source partition into >4 calls/session."""
+    phase="strict_child_checkpoint"
+    def hold(reason):
+        gate.report("context_budget","adaptive_split_held",reason=reason)
+        gate.pause_context_budget()
+    def check():
+        gate.check("context_budget")
+        if not current():hold("split_source_changed")
+        if adaptive_split_plan(chunk,gate.context_proof,limit=2048)!=plan:hold("split_plan_changed")
+    if (type(index)is not int or index<0 or not re.fullmatch(r"[a-f0-9]{16}",slug)
+            or not re.fullmatch(r"[a-f0-9]{64}",item.get("sha256",""))
+            or not isinstance(plan,tuple) or not 5<=len(plan)<=6
+            or "".join(p for p,_ in plan)!=chunk):hold("strict_child_scope")
+    check()
+    key=dict(schema="strict-2048-child-prefix-v1",recipe=h((FRAGMENT_RECIPE_SOURCE+MODEL+PIN).encode()),
+             source_sha=item["sha256"],slug=slug,source_path=item["path"],parent_index=index,
+             parent_sha=h(chunk.encode()),children=[{"sha":h(p.encode()),"context":n} for p,n in plan])
+    folder=directory/"strict-2048-children"
+    if directory.is_symlink() or folder.is_symlink():hold("strict_child_path")
+    folder.mkdir(mode=0o700,exist_ok=True)
+    if folder.is_symlink() or not folder.is_dir():hold("strict_child_path")
+    path=folder/(slug+"-"+item["sha256"]+"-"+str(index)+"-"+key["parent_sha"]+".json")
+    pending=path.with_suffix(".pending")
+    if folder.stat().st_uid!=os.getuid() or folder.stat().st_mode&0o077:hold("strict_child_path")
+    def read_private(p):
+        if p.is_symlink():hold("strict_child_path")
+        try:
+            fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW)
+            with os.fdopen(fd,"rb") as f:
+                st=os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_mode&0o077 or st.st_size>65536:hold("strict_child_path")
+                data=f.read(65537)
+                if len(data)!=st.st_size or len(data)>65536:hold("strict_child_receipt_changed")
+                return data
+        except FileNotFoundError:return None
+    def existing():return read_private(path)
+    def decode_records(value):
+        if value is None:return []
+        try:
+            saved=json.loads(value)
+            if type(saved)is not dict or set(saved)!=(set(key)|{"prefix"}) or any(saved[k]!=v for k,v in key.items()):hold("strict_child_identity")
+            records=saved["prefix"]
+            if type(records)is not list or len(records)>len(plan):hold("strict_child_identity")
+            for i,record in enumerate(records):
+                if type(record)is not dict or set(record)!={"sha","items"} or record["sha"]!=key["children"][i]["sha"] or not verified_fragment_items(record["items"],plan[i][0]):hold("strict_child_identity")
+            return records
+        except (ValueError,KeyError,TypeError):hold("strict_child_identity")
+    def sync_folder():
+        fd=os.open(folder,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+    old=existing();prefix=decode_records(old)
+    pending_bytes=read_private(pending)
+    if pending_bytes is not None:
+        # A fully fsynced exact child may survive an interruption before
+        # rename. Recover only one validated successor over the exact old
+        # prefix; ambiguous/partial files stay held without a new inference.
+        next_prefix=decode_records(pending_bytes)
+        if len(next_prefix)!=len(prefix)+1 or next_prefix[:-1]!=prefix:hold("strict_child_receipt_changed")
+        check()
+        if existing()!=old or read_private(pending)!=pending_bytes:hold("strict_child_receipt_changed")
+        os.replace(pending,path);sync_folder()
+        if existing()!=pending_bytes:hold("strict_child_receipt_changed")
+        old=pending_bytes;prefix=next_prefix
+        trace["split_children_recovered"]=trace.get("split_children_recovered",0)+1
+    trace["split_children_reused"]=trace.get("split_children_reused",0)+len(prefix)
+    def combined():return [fact for record in prefix for fact in record["items"]]
+    if len(combined())>6:hold("split_fact_cap")
+    if len(prefix)<len(plan):
+        check();prepare_adaptive_split(chunk,plan,gate)
+        start_model()
+        piece,_=plan[len(prefix)];found=[]
+        for mode in (0,1):
+            check()
+            def request():
+                trace["calls"]+=1
+                return infer(piece,mode)
+            try:found=gate.run("split_inference" if mode==0 else "split_id_fallback",request)
+            except (json.JSONDecodeError,InvalidSummaryReply):found=[]
+            check()
+            if verified_fragment_items(found,piece):break
+            found=[]
+        if not found:hold("split_child_unverified")
+        prefix=prefix+[{"sha":h(piece.encode()),"items":found}]
+        payload=(json.dumps(dict(key,prefix=prefix),ensure_ascii=False,sort_keys=True)+"\n").encode()
+        check()
+        if existing()!=old or pending.exists():hold("strict_child_receipt_changed")
+        fd=os.open(pending,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+        try:
+            with os.fdopen(fd,"wb") as f:
+                f.write(payload);f.flush();os.fsync(f.fileno())
+            check()
+            if existing()!=old or read_private(pending)!=payload:hold("strict_child_receipt_changed")
+            os.replace(pending,path);sync_folder()
+        except BaseException:
+            # Preserve unknown pending evidence; no overwrite/retry.
+            raise
+        if existing()!=payload:hold("strict_child_receipt_changed")
+        trace["split_children_checked"]=trace.get("split_children_checked",0)+1
+        if len(combined())>6:hold("split_fact_cap")
+        if len(prefix)<len(plan):
+            gate.check(phase)
+            with gate.mutex:
+                gate.reason="split_child_checkpoint"
+                gate.report(phase,"paused",reason=gate.reason,children=len(prefix),total=len(plan))
+            raise LocalSessionPaused(gate.reason)
+    check()
+    result=combined()
+    if not verified_fragment_items(result,chunk):hold("split_parent_unverified")
+    return result
 
 
 def host_pressure():
@@ -1214,7 +1372,7 @@ def prior_fragment_matches(saved,key,chunks,history_lookup):
     return result
 
 
-def collect_verified_fragments(directory, slug, item, text, trace, max_new=None, *, compute=None, history_lookup=None):
+def collect_verified_fragments(directory, slug, item, text, trace, max_new=None, *, compute=None, history_lookup=None, indexed_compute=None):
     """Store an exact contiguous prefix privately; return nothing until complete."""
     if not re.fullmatch(r"[0-9a-f]{16}", slug) or h(text.encode()) != item["sha256"]:
         raise ValueError("OPENWIKI_SUMMARY_SOURCE_CHANGED")
@@ -1265,7 +1423,7 @@ def collect_verified_fragments(directory, slug, item, text, trace, max_new=None,
             prefix.append(historic[index]);trace["historical_fragments_reused"]=trace.get("historical_fragments_reused",0)+1
         else:
             if max_new is not None and computed>=max_new:break
-            found=compute(chunk,trace)
+            found=(indexed_compute(chunk,trace,index) if indexed_compute is not None else compute(chunk,trace))
             if not verified_fragment_items(found,chunk):raise ValueError("OPENWIKI_SUMMARY_NO_VERIFIED_EXCERPT")
             prefix.append(dict(hash=h(chunk.encode()),items=found));computed+=1
             trace["fragments_checked"]=trace.get("fragments_checked",0)+1
@@ -1389,8 +1547,17 @@ def main():
                 local.enter_context(guarded_session(gate))
                 started = False
                 startup_error = None
-                def compute_missing(chunk, trace):
-                    nonlocal started, startup_error
+                strict_child_computed = False
+                def compute_missing(chunk, trace, parent_index=None):
+                    nonlocal started, startup_error, strict_child_computed
+                    if strict_child_computed:
+                        # A final newly checked child may complete a parent, but
+                        # must not grant another inference in this invocation.
+                        gate.check("strict_child_checkpoint")
+                        with gate.mutex:
+                            gate.reason="split_child_checkpoint"
+                            gate.report("strict_child_checkpoint","paused",reason=gate.reason)
+                        raise LocalSessionPaused(gate.reason)
                     if startup_error is not None:
                         raise startup_error
                     if gate is not None:gate.check("chunk")
@@ -1411,25 +1578,31 @@ def main():
                     elif gate is not None and gate.adaptive_context and not args.adaptive_split_2048:
                         planned,_=summary_request(chunk,0)
                         apply_adaptive_context(planned,gate,preflight=True)
-                    if not started:
-                        if args.adaptive_split_2048:
-                            strict_server_context(gate)
+                    def start_model():
+                        nonlocal started,startup_error
+                        if started:return
+                        if args.adaptive_split_2048:strict_server_context(gate)
                         try:
-                            if gate is not None:
-                                gate.run("server_ready",lambda:local.enter_context(model()))
-                            else:
-                                local.enter_context(model())
-                        except (OSError, ValueError, RuntimeError) as exc:
-                            startup_error = exc
+                            if gate is not None:gate.run("server_ready",lambda:local.enter_context(model()))
+                            else:local.enter_context(model())
+                        except (OSError,ValueError,RuntimeError) as exc:
+                            startup_error=exc
                             raise
-                        started = True
+                        started=True
+                    if args.adaptive_split_2048 and split is not None and len(split)>4:
+                        def start_strict_child():
+                            nonlocal strict_child_computed
+                            start_model()
+                            strict_child_computed=True
+                        return strict_child_progress(partial,slug,item,parent_index,chunk,split,trace,gate,current=current,start_model=start_strict_child)
+                    start_model()
                     if split is not None:return summarize_adaptive_split(chunk,split,trace,gate,current=current)
                     return summarize_chunk(chunk, trace)
 
                 for slug,item,raw,dest in targets:
                     try:
                         facts=collect_verified_fragments(partial,slug,item,raw.decode("utf-8"),
-                                                         trace,args.max_new_chunks,compute=compute_missing,
+                                                         trace,args.max_new_chunks,compute=compute_missing,indexed_compute=compute_missing if args.adaptive_split_2048 else None,
                                                          history_lookup=lambda old:historical_source_for(item,old))
                         if facts is None:
                             continue
