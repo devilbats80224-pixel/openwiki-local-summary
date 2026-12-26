@@ -36,12 +36,14 @@ with tempfile.TemporaryDirectory() as temp:
     second=source/"Second.md"; second.write_text("# Second\n\nSynthetic sibling old fact.\n")
     sibling=source/"交易"; sibling.mkdir()
     target=sibling/"驗收.md"
-    target.write_text("# 驗收\n\n## 交易檢查\n\nSynthetic target.\n")
+    target.write_text("# 驗收\n\n## 交易檢查｜安全、驗收\n\nSynthetic target.\n\n## 重複｜項目\n\nA.\n\n## 重複、項目\n\nB.\n\n## 重複項目-1！\n\nC.\n\n## L10\n\nD.\n")
     peer=source/"偏好.md"; peer.write_text("# 偏好\n")
     href=quote(peer.name)
-    sibling_href="../"+quote(target.relative_to(source).as_posix())+"#"+quote("交易檢查")
+    sibling_href="../"+quote(target.relative_to(source).as_posix())+"#"+quote("交易檢查｜安全、驗收")
     sub=source/"規則"; sub.mkdir()
-    cross=sub/"橋接.md"; cross.write_text(f"# 橋接\n\n[同層外]({sibling_href})\n")
+    cross=sub/"橋接.md"; cross.write_text(f"# 橋接\n\n[同層外]({sibling_href})\n\n[[驗收#交易檢查｜安全、驗收|原位]]\n")
+    ambiguous=source/"歧義.md"
+    ambiguous.write_text(f"# 歧義\n\n[[驗收#重複｜項目|歧義保留]]\n\n[[驗收#缺少｜項目|缺少保留]]\n\n[[驗收#重複項目-1！|後綴保留]]\n\n[[驗收#L10|行號保留]]\n")
     same=source/"連結.md"
     same.write_text(f"# 連結\n\n[同層]({href})\n\n`[原樣]({href})`\n\n```md\n[程式碼]({href})\n```\n\n[外站](https://example.test/{href})\n")
     page_for=lambda rel: live/"obsidian-mirror-wiki"/"openwiki"/(sha256(rel.encode()).hexdigest()[:16]+".md")
@@ -58,8 +60,8 @@ with tempfile.TemporaryDirectory() as temp:
     old="ok=call('submit_plan',**claim_plan(rid,mode,'raw',plan,deletes))"
     assert legacy.count(old)==1
     legacy=legacy.replace(old,"ok=call('submit_plan',runId=rid,pages=plan,deletePages=deletes)")
-    legacy=legacy.replace("raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()})", "pass")
-    legacy=legacy.replace("normalized-markdown-v3-relative-links", "normalized-markdown-v2")
+    legacy=legacy.replace("raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()},by_heading)", "pass")
+    legacy=legacy.replace("normalized-markdown-v4-heading-fragments", "normalized-markdown-v2")
     old_code=root/"legacy.py"; old_code.write_text(legacy)
     def run(path,expected=True,*args):
         result=subprocess.run([python,"-I","-B",str(path),*args],env=env,capture_output=True,text=True,timeout=120)
@@ -104,9 +106,16 @@ with tempfile.TemporaryDirectory() as temp:
     raw_same=page_for(same.name).read_text()
     assert f"[同層]({page_for(peer.name).name})" in raw_same, "same-directory percent-encoded target was not resolved"
     target_page=page_for(target.relative_to(source).as_posix())
-    assert f"[同層外]({target_page.name}#{quote('交易檢查')})" in page_for(cross.relative_to(source).as_posix()).read_text(), "relative sibling target or its anchor was lost"
+    assert f"[同層外]({target_page.name}#{quote('交易檢查安全驗收')})" in page_for(cross.relative_to(source).as_posix()).read_text(), "relative sibling target or its anchor was lost"
     assert f"`[原樣]({href})`" in raw_same and f"[程式碼]({href})" in raw_same and f"https://example.test/{href}" in raw_same
+    assert f"[原位]({target_page.name}#{quote('交易檢查安全驗收')})" in page_for(cross.relative_to(source).as_posix()).read_text()
     assert "broken internal link" not in page_for(cross.relative_to(source).as_posix()).read_text(), "native reader rejected the sibling href or anchor"
+    ambiguous_page=page_for(ambiguous.name).read_text()
+    assert f"[歧義保留]({target_page.name}#{quote('重複｜項目')})" in ambiguous_page
+    assert f"[缺少保留]({target_page.name}#{quote('缺少｜項目')})" in ambiguous_page
+    assert f"[後綴保留]({target_page.name}#{quote('重複項目-1！')})" in ambiguous_page
+    assert f"[行號保留]({target_page.name}#L10)" in ambiguous_page
+    assert "broken internal link" in ambiguous_page
     index=next(i for i,line in enumerate(raw_same.splitlines()) if line.startswith("[同層]"))
     assert "broken internal link" not in raw_same.splitlines()[index-1]
     target.unlink()

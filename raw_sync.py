@@ -9,6 +9,7 @@ import hashlib
 import fcntl
 import re
 import posixpath
+import unicodedata
 from urllib.parse import quote, unquote, urlsplit
 fixture=root/'obsidian-mirror-wiki'
 cli=root/'cli/node_modules/openwiki/dist/cli/cli.js'
@@ -47,7 +48,49 @@ _INLINE = re.compile(
     r"|(?<![!\\])\[(?P<label>[^\[\]\n]+)\]\((?P<href>[^\s()]+)\)"
 )
 
-def relative_note_links(raw, origin, by_path):
+# Match native OpenWiki 0.9's plain ATX heading-anchor rules. Only
+# rewrite a uniquely identifiable existing heading; unknown, duplicate,
+# line/custom anchors and markup-bearing headings remain unchanged.
+_JS_SPACE="\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+def heading_slug(text):
+    return "".join("-" if c in _JS_SPACE else c for c in text.strip(_JS_SPACE).lower()
+                   if c in _JS_SPACE or c in "_-" or unicodedata.category(c)[0] in "LMN")
+
+def unique_heading_anchors(text, title):
+    headings=[title]
+    fence=None
+    for line in text.splitlines():
+        marker=re.match(r"^\s*(`{3,}|~{3,})(.*)$",line)
+        if marker:
+            if fence is None:fence=marker[1]
+            elif marker[1][0]==fence[0] and len(marker[1])>=len(fence) and not marker[2].strip():fence=None
+            continue
+        if fence:continue
+        m=re.fullmatch(r"#{1,6}\s+(.+?)\s*#*\s*",line)
+        if m:headings.append(m[1])
+    slugs=[heading_slug(h) for h in headings]
+    # Native duplicate suffix assignment is per *base*. A heading whose
+    # own base ends in "-1" may collide with an earlier duplicate's
+    # generated anchor, even though that base itself occurs only once.
+    counts={};assigned=[]
+    for slug in slugs:
+        count=counts.get(slug,0)
+        assigned.append(slug if not count else f"{slug}-{count}" if slug else "")
+        counts[slug]=count+1
+    return {h:slug for h,slug,actual in zip(headings,slugs,assigned)
+            if slug and counts[slug]==1 and assigned.count(actual)==1
+            and not re.search(r"[`*_<>&\[\]\\]",h) and h.count("#")==0}
+
+def existing_heading_fragment(fragment, anchors):
+    try:
+        if re.search(r"%(?![0-9a-fA-F]{2})",fragment):return fragment
+        decoded=unquote(fragment,errors="strict")
+    except (ValueError,UnicodeError):return fragment
+    if re.fullmatch(r"L[0-9]+(?:C[0-9]+)?(?:-L[0-9]+(?:C[0-9]+)?)?",decoded):return fragment
+    if decoded in anchors.values():return fragment
+    return quote(anchors[decoded]) if decoded in anchors else fragment
+
+def relative_note_links(raw, origin, by_path, by_heading=None):
     fence=None
     def link(match):
         if match.group("code"):
@@ -67,6 +110,7 @@ def relative_note_links(raw, origin, by_path):
         if target is None:
             return match[0]
         _, sep, fragment=href.partition("#")
+        if sep and by_heading is not None:fragment=existing_heading_fragment(fragment,by_heading.get(target,{}))
         return f"[{match.group('label')}]({target}.md{sep}{fragment})"
     result=[]
     for line in raw.splitlines(keepends=True):
@@ -175,6 +219,17 @@ def main():
     policy_changed=bool(git('diff','--cached','--name-only','--',render_marker.name).strip())
     if policy_changed:
         git('commit','-qm','Record native raw-link policy','--',render_marker.name)
+    anchor_marker=fixture/'openwiki-heading-link-policy.json'
+    anchor_policy=b'{"policy":"unique-native-heading-fragments-v1","schema":1}\n'
+    if anchor_marker.exists():
+        if anchor_marker.is_symlink() or anchor_marker.read_bytes()!=anchor_policy:
+            raise ValueError('OPENWIKI_HEADING_LINK_POLICY_CONFLICT')
+    else:
+        with anchor_marker.open('xb') as out:out.write(anchor_policy)
+    git('add','--',anchor_marker.name)
+    anchor_changed=bool(git('diff','--cached','--name-only','--',anchor_marker.name).strip())
+    if anchor_changed:git('commit','-qm','Record native heading link policy','--',anchor_marker.name)
+    policy_changed=policy_changed or anchor_changed
     meta={}
     for f,raw,body in batch:
         rel=f.relative_to(source).as_posix()
@@ -195,14 +250,18 @@ def main():
     git('add','-A','--','sources')
     diff=git('diff','--cached','--name-only','--','sources').splitlines()
     if diff:git('commit','-qm','Snapshot formal Obsidian notes')
+    # Exact target headings from the unchanged mirrored source snapshots.
+    # The displayed page always prepends its title; include it in collision checks.
+    def source_body(ref):
+        return re.sub(r'\A\s*---\s*\n.*?\n---\s*\n','',(fixture/ref).read_text(),count=1,flags=re.S)
+    by_heading={slug:unique_heading_anchors(source_body(x['source']),x['title']) for slug,x in meta.items()}
     def render(t,ref):
         if ref.endswith('.json'):
             body='\n'.join(f"- [{x['title']}]({slug}.md)" for slug,x in meta.items())
         else:
             slug=Path(ref).stem
             x=meta[slug]
-            raw=(fixture/ref).read_text()
-            raw=re.sub(r'\A\s*---\s*\n.*?\n---\s*\n','',raw,count=1,flags=re.S)
+            raw=source_body(ref)
             lookup={v['title']:k for k,v in meta.items()}
             lookup.update({v['path'].removesuffix('.md'):k for k,v in meta.items()})
             def wiki_link(m):
@@ -213,10 +272,10 @@ def main():
                 label=alias if sep else term
                 if slug and not any(c in label for c in '[]\n'):
                     dest=slug+'.md'
-                    if heading: dest+='#'+quote(heading)
+                    if heading: dest+='#'+existing_heading_fragment(quote(heading),by_heading.get(slug,{}))
                     return f'[{label}]({dest})'
                 return label
-            raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()})
+            raw=relative_note_links(raw,x['path'],{v['path']:k for k,v in meta.items()},by_heading)
             raw=re.sub(r'\[\[([^\]\n]+)\]\]',wiki_link,raw)
             body=f"Obsidian 正本：{x['path']}\n\n"+raw
         return f'# {t}\n\n{body}\n'.encode('utf-8')
@@ -234,7 +293,7 @@ def main():
     stale={page for page,digest in fingerprints.items()
            if not isinstance(previous,dict) or previous.get(page)!=digest
            or not (fixture/page.lstrip("/")).is_file()}
-    render_rev='normalized-markdown-v3-relative-links'
+    render_rev='normalized-markdown-v4-heading-fragments'
     success=root/(fixture.name+'.receipt')
     head=git('rev-parse','HEAD').strip()
     stamp=render_rev+' '+head+'\n'
