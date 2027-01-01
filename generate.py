@@ -351,34 +351,35 @@ def summarize_adaptive_split(chunk, plan, trace, gate, *, current):
             if verified_fragment_items(found,piece):break
             found=[]
         if not found:hold("split_child_unverified")
-        out.extend(found)
-        if len(out)>6:hold("split_fact_cap")
+        out.append(found)
     check_current()
-    if not verified_fragment_items(out,chunk):hold("split_parent_unverified")
-    return out
+    result=assemble_verified_split_facts(out,plan,chunk)
+    if result is None:hold("split_parent_unverified")
+    return result
 
 
-def strict_child_progress(directory, slug, item, index, chunk, plan, trace, gate, *, current, start_model):
-    """One new verified child per guarded invocation, exact same parent.
-    Never publish a partial parent, never reset or overwrite a mismatching
-    receipt, and never turn the >4 source partition into >4 calls/session."""
-    phase="strict_child_checkpoint"
+def checkpointed_split_progress(directory, slug, item, index, chunk, plan, trace, gate, *, current, start_model, strict):
+    """Persist each independently verified child before proceeding.
+    Strict mode retains its one-child session policy; adaptive mode resumes
+    within the existing bounded resource guard, never re-infers a saved child."""
+    phase="strict_child_checkpoint" if strict else "adaptive_child_checkpoint"
+    limit=2048 if strict else 4096
     def hold(reason):
         gate.report("context_budget","adaptive_split_held",reason=reason)
         gate.pause_context_budget()
     def check():
         gate.check("context_budget")
         if not current():hold("split_source_changed")
-        if adaptive_split_plan(chunk,gate.context_proof,limit=2048)!=plan:hold("split_plan_changed")
+        if adaptive_split_plan(chunk,gate.context_proof,limit=limit)!=plan:hold("split_plan_changed")
     if (type(index)is not int or index<0 or not re.fullmatch(r"[a-f0-9]{16}",slug)
             or not re.fullmatch(r"[a-f0-9]{64}",item.get("sha256",""))
-            or not isinstance(plan,tuple) or not 5<=len(plan)<=6
+            or not isinstance(plan,tuple) or not (5 if strict else 2)<=len(plan)<=6
             or "".join(p for p,_ in plan)!=chunk):hold("strict_child_scope")
     check()
-    key=dict(schema="strict-2048-child-prefix-v1",recipe=h((FRAGMENT_RECIPE_SOURCE+MODEL+PIN).encode()),
+    key=dict(schema="strict-2048-child-prefix-v1" if strict else "adaptive-source-child-prefix-v1",recipe=h((FRAGMENT_RECIPE_SOURCE+MODEL+PIN).encode()),
              source_sha=item["sha256"],slug=slug,source_path=item["path"],parent_index=index,
              parent_sha=h(chunk.encode()),children=[{"sha":h(p.encode()),"context":n} for p,n in plan])
-    folder=directory/"strict-2048-children"
+    folder=directory/("strict-2048-children" if strict else "adaptive-source-children")
     if directory.is_symlink() or folder.is_symlink():hold("strict_child_path")
     folder.mkdir(mode=0o700,exist_ok=True)
     if folder.is_symlink() or not folder.is_dir():hold("strict_child_path")
@@ -427,11 +428,11 @@ def strict_child_progress(directory, slug, item, index, chunk, plan, trace, gate
         old=pending_bytes;prefix=next_prefix
         trace["split_children_recovered"]=trace.get("split_children_recovered",0)+1
     trace["split_children_reused"]=trace.get("split_children_reused",0)+len(prefix)
-    def combined():return [fact for record in prefix for fact in record["items"]]
-    if len(combined())>6:hold("split_fact_cap")
     if len(prefix)<len(plan):
         check();prepare_adaptive_split(chunk,plan,gate)
         start_model()
+    while len(prefix)<len(plan):
+        check()
         piece,_=plan[len(prefix)];found=[]
         for mode in (0,1):
             check()
@@ -460,17 +461,21 @@ def strict_child_progress(directory, slug, item, index, chunk, plan, trace, gate
             raise
         if existing()!=payload:hold("strict_child_receipt_changed")
         trace["split_children_checked"]=trace.get("split_children_checked",0)+1
-        if len(combined())>6:hold("split_fact_cap")
-        if len(prefix)<len(plan):
+        old=payload
+        if strict and len(prefix)<len(plan):
             gate.check(phase)
             with gate.mutex:
                 gate.reason="split_child_checkpoint"
                 gate.report(phase,"paused",reason=gate.reason,children=len(prefix),total=len(plan))
             raise LocalSessionPaused(gate.reason)
     check()
-    result=combined()
-    if not verified_fragment_items(result,chunk):hold("split_parent_unverified")
+    result=assemble_verified_split_facts([record["items"] for record in prefix],plan,chunk)
+    if result is None:hold("split_parent_unverified")
     return result
+
+
+def strict_child_progress(directory, slug, item, index, chunk, plan, trace, gate, *, current, start_model):
+    return checkpointed_split_progress(directory,slug,item,index,chunk,plan,trace,gate,current=current,start_model=start_model,strict=True)
 
 
 def host_pressure():
@@ -1319,7 +1324,7 @@ def unique_claim_evidence(facts):
 
 
 def verified_fragment_items(items, chunk):
-    return (type(items) is list and 1 <= len(items) <= 6 and all(
+    return (type(items) is list and bool(items) and all(
         type(item) is dict and set(item) == {"summary", "evidence"}
         and type(item["summary"]) is str and 4 <= len(item["summary"]) <= 145
         and type(item["evidence"]) is str and 5 <= len(item["evidence"]) <= 100
@@ -1328,6 +1333,24 @@ def verified_fragment_items(items, chunk):
         and not re.search(r"https?://|[\r\n<>]", item["summary"])
         for item in items
     ))
+
+def assemble_verified_split_facts(children, plan, chunk):
+    """No arbitrary aggregate fact count. Exact source evidence per child
+    and complete parent partition are still mandatory. Exact duplicate
+    claim/evidence pairs coalesce; conflicting wording over one identical
+    evidence quote stays ambiguous rather than become a ready summary."""
+    if not isinstance(plan,tuple) or type(children)is not list or len(children)!=len(plan) or "".join(piece for piece,_ in plan)!=chunk:
+        return None
+    facts=[]
+    for rows,(piece,_) in zip(children,plan):
+        if not verified_fragment_items(rows,piece):return None
+        facts.extend(rows)
+    result=unique_claim_evidence(facts)
+    by_evidence={}
+    for row in result:
+        old=by_evidence.setdefault(row["evidence"],row["summary"])
+        if old!=row["summary"]:return None
+    return result if verified_fragment_items(result,chunk) else None
 
 
 def historical_source_for(item, source_sha):
@@ -1480,11 +1503,16 @@ def main():
     ap.add_argument("--guard-local-session",action="store_true",
                     help="Guard a bounded private macOS session; requires explicit chunk cap.")
     ap.add_argument("--max-session-seconds",type=int,choices=range(15,301),default=120)
+    ap.add_argument("--note-slug",help="Select one exact current pending source note; requires --note-source-sha.")
+    ap.add_argument("--note-source-sha",help="Expected exact current raw source SHA-256 for --note-slug.")
     ap.add_argument("--source-extractive",action="store_true",help="Local source index only; no model request or model receipt overwrite.")
     ap.add_argument("--adaptive-context",action="store_true",help="Opt-in pinned full-prompt context budget; guarded sessions only.")
     ap.add_argument("--adaptive-split",action="store_true",help="Opt-in exact bounded over-budget parent splitting; adaptive guarded sessions only.")
     ap.add_argument("--adaptive-split-2048",action="store_true",help="Hard 2048 cap; requires guarded adaptive split, no legacy fallback.")
     args=ap.parse_args()
+    selected=args.note_slug is not None or args.note_source_sha is not None
+    if selected and (not re.fullmatch(r"[a-f0-9]{16}",args.note_slug or "") or not re.fullmatch(r"[a-f0-9]{64}",args.note_source_sha or "") or args.max_notes!=1 or args.source_extractive or not args.guard_local_session):
+        ap.error("exact note selection requires a slug, current source SHA, one guarded model note")
     if args.source_extractive:
         if args.guard_local_session or args.max_new_chunks is not None or args.adaptive_context or args.adaptive_split or args.adaptive_split_2048:ap.error("source extractive mode does not use model options")
         print(json.dumps(generate_source_extractive(args.max_notes)),flush=True)
@@ -1507,9 +1535,12 @@ def main():
         with (LIVE/(REPO.name+".lock")).open("a") as source_lock:
             fcntl.flock(source_lock,fcntl.LOCK_SH|fcntl.LOCK_NB)
             entries=json.loads((REPO/"sources/index.json").read_bytes())
+            if selected and entries.get(args.note_slug,{}).get("sha256")!=args.note_source_sha:
+                raise ValueError("OPENWIKI_SUMMARY_SELECTION_STALE")
             candidates=[]
             rewrites=[]
             for slug,item in entries.items():
+                if selected and slug!=args.note_slug:continue
                 dest=model_cache/(slug+".json")
                 raw=safe_source(slug,item)
                 text=raw.decode("utf-8")
@@ -1532,11 +1563,12 @@ def main():
             retry={}
         pending={slug:item["sha256"] for slug,item,_,_ in candidates}
         retry={slug:rec for slug,rec in retry.items()
-               if isinstance(rec,dict) and rec.get("source_sha")==pending.get(slug) and slug in pending}
+               if (selected and slug!=args.note_slug) or isinstance(rec,dict) and rec.get("source_sha")==pending.get(slug) and slug in pending}
         candidates=retry_order(candidates,retry)
         reused=min(len(rewrites),args.max_notes)
         trace={"sources":len(entries),"pending_before":len(candidates)+len(rewrites),
                "updated":reused,"calls":0,"failed":0,"anchors_refreshed":reused}
+        if selected:trace["selected_scope"]=True
         targets=candidates[:args.max_notes-reused]
         if targets:
             partial=HERE/"fragment-progress"
@@ -1574,7 +1606,12 @@ def main():
                         if not current():
                             gate.report("context_budget","adaptive_split_held",reason="split_source_changed")
                             gate.pause_context_budget()
-                        prepare_adaptive_split(chunk,split,gate)
+                        # Checkpointed paths reserve a runner tier only for
+                        # an actually missing child; a complete prefix can
+                        # finish the parent without model startup or capacity
+                        # re-admission after other already processed parents.
+                        if args.adaptive_split_2048 and len(split)<=4:
+                            prepare_adaptive_split(chunk,split,gate)
                     elif gate is not None and gate.adaptive_context and not args.adaptive_split_2048:
                         planned,_=summary_request(chunk,0)
                         apply_adaptive_context(planned,gate,preflight=True)
@@ -1595,6 +1632,8 @@ def main():
                             start_model()
                             strict_child_computed=True
                         return strict_child_progress(partial,slug,item,parent_index,chunk,split,trace,gate,current=current,start_model=start_strict_child)
+                    if split is not None and not args.adaptive_split_2048:
+                        return checkpointed_split_progress(partial,slug,item,parent_index,chunk,split,trace,gate,current=current,start_model=start_model,strict=False)
                     start_model()
                     if split is not None:return summarize_adaptive_split(chunk,split,trace,gate,current=current)
                     return summarize_chunk(chunk, trace)
@@ -1602,7 +1641,7 @@ def main():
                 for slug,item,raw,dest in targets:
                     try:
                         facts=collect_verified_fragments(partial,slug,item,raw.decode("utf-8"),
-                                                         trace,args.max_new_chunks,compute=compute_missing,indexed_compute=compute_missing if args.adaptive_split_2048 else None,
+                                                         trace,args.max_new_chunks,compute=compute_missing,indexed_compute=compute_missing if args.adaptive_split else None,
                                                          history_lookup=lambda old:historical_source_for(item,old))
                         if facts is None:
                             continue
