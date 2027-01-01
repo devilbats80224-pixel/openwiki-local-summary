@@ -220,3 +220,26 @@ class TestSummaryFragments(unittest.TestCase):
         items=self.resume(self.draft,self.slug,self.item,self.text,{},max_new=1,compute=compute)
         self.assertEqual(chunks,[self.second])
         self.assertEqual(items,self.fact(self.first)+self.fact(self.second))
+
+    def test_exact_pending_selection_never_reads_held_unrelated_source_or_changes_its_retry(self):
+        self.prepare()
+        (self.src/self.item["path"]).write_text(self.text)
+        (self.mirror/self.item["source"]).write_text(self.text)
+        other_slug="abcdef1234567890";other=dict(path="missing-held.md",title="其他待核對",source=f"sources/{other_slug}.md",sha256="0"*64)
+        entries={other_slug:other,self.slug:self.item}
+        (self.mirror/"sources/index.json").write_text(json.dumps(entries))
+        retry={other_slug:{"source_sha":"0"*64,"held_at":12,"reason":"CONTEXT_BUDGET"}}
+        (self.state/"summary-retry.json").write_text(json.dumps(retry))
+        main=self.gen["main"];seen=[]
+        def compute(chunk,trace):seen.append(chunk);return self.fact(chunk)
+        cli=["generate.py","--max-notes","1","--max-new-chunks","4","--guard-local-session","--note-slug",self.slug,"--note-source-sha",self.item["sha256"]]
+        with patch.dict(main.__globals__,{"model":nullcontext,"summarize_chunk":compute,"host_pressure":lambda:(1,0)}):
+            with patch("sys.argv",cli):main()
+            self.assertEqual(seen,self.parts)
+            status=json.loads((self.state/"generation-status.json").read_bytes())
+            self.assertEqual(status["pending_before"],1);self.assertEqual(status["updated"],1);self.assertTrue(status["selected_scope"]);self.assertEqual(status["sources"],2)
+            self.assertEqual(json.loads((self.state/"summary-retry.json").read_bytes()),retry)
+            with patch("sys.argv",cli[:-1]+["f"*64]),self.assertRaisesRegex(ValueError,"OPENWIKI_SUMMARY_SELECTION_STALE"):main()
+            self.assertEqual(seen,self.parts)
+        self.assertEqual(set(self.pub["canonical_ready"]({self.slug:self.item})),{self.slug})
+        self.assertFalse((self.state/"ready"/(other_slug+".json")).exists())

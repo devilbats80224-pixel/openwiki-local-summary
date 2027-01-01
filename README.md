@@ -277,3 +277,26 @@ starts a model/tokenizer/server, transmits private notes or publishes output.
 There is no runtime change or memory/context-size claim. Any future actual
 native tokenization, model quality, resource and full-input fit validation
 remains separate.
+
+### Exact note selection and resumable adaptive split facts
+
+A guarded model run may select one current pending note by its exact 16-hex
+source slug and current 64-hex source SHA using `--note-slug SLUG
+--note-source-sha SHA --max-notes 1` alongside the existing mandatory
+guard and chunk budget. This is a selected-scope receipt, not a full corpus
+completion count; other notes, retry records, original files and published
+pages are untouched. A mismatching source digest fails before source reading
+or model startup.
+
+Adaptive split children now use owner-local, atomic source/recipe/parent/child
+bound checkpoint receipts, independent of previously existing strict-2048
+receipts. Each verified child is committed before the next inference. An
+interrupted run resumes the exact verified prefix without recomputation and
+never publishes a partial parent. Once the entire parent is present, retain
+all distinct independently evidence-validated claim/quote pairs, with no
+arbitrary six-fact aggregate rejection. Exact duplicates coalesce; different
+claims relying on one identical quote require review rather than publication.
+The strict-2048 long-parent one-child-per-session guard and all context,
+resource, source, permission and publication guards remain in force. Existing
+parent fragment records keep their recipe identity; no source or model is
+downloaded, rewritten, or retrained for this change.

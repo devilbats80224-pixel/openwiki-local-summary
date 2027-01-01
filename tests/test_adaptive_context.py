@@ -258,12 +258,12 @@ class TestAdaptiveContext(unittest.TestCase):
                 with patch.dict(self.globals,{"infer":exact}):
                     result=self.gen["summarize_adaptive_split"](chunk,plan,trace,self.gate,current=lambda:True)
                 self.assertEqual(sent,[p for p,_ in plan])
-                self.assertEqual(len(result),count)
+                self.assertEqual(len(result),len({p.strip()[:8] for p,_ in plan}))
                 self.assertEqual(trace["calls"],count)
                 self.assertTrue(self.gen["verified_fragment_items"](result,chunk))
 
-    def test_split_failure_stale_and_fact_cap_never_persist_parent(self):
-        for failure in ("middle","stale","over_cap","bad_plan"):
+    def test_split_failure_stale_and_conflicting_evidence_never_persist_parent(self):
+        for failure in ("middle","stale","conflict","bad_plan"):
             with self.subTest(failure=failure):
                 self.gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
                 self.gate.adaptive_context=True
@@ -280,7 +280,7 @@ class TestAdaptiveContext(unittest.TestCase):
                     seen.append((piece,mode))
                     if failure=="middle" and piece==plan[1][0]:return []
                     rows=[{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
-                    if failure=="over_cap":rows*=3
+                    if failure=="conflict":rows.append(dict(rows[0],summary="不同且衝突的陳述。"))
                     return rows
                 def current():return failure!="stale" or len(seen)<2
                 def compute(piece,trace):
@@ -297,7 +297,7 @@ class TestAdaptiveContext(unittest.TestCase):
                 self.assertEqual(self.gate.reason,"context_budget")
                 if failure=="bad_plan":self.assertEqual(seen,[])
                 if failure=="stale":self.assertEqual(len(seen),2)
-                if failure=="over_cap":self.assertEqual(len(seen),3)
+                if failure=="conflict":self.assertEqual(len(seen),4)
                 if failure=="middle":self.assertEqual(len(seen),3)
 
     def test_split_preflight_never_reserves_unverified_legacy_capacity(self):
@@ -416,7 +416,7 @@ class TestAdaptiveContext(unittest.TestCase):
                 return [{"summary":"合成測試內容。","evidence":piece.strip()[:8]}]
             with patch.dict(self.globals,{"infer":fake}):
                 results=self.gen["summarize_adaptive_split"](chunk,plan,{"calls":0},gate,current=lambda:True)
-            self.assertEqual(sent,[p for p,_ in plan]);self.assertEqual(len(results),count)
+            self.assertEqual(sent,[p for p,_ in plan]);self.assertEqual(len(results),len({p.strip()[:8] for p,_ in plan}))
         self.assertIsNone(self.gen["adaptive_split_plan"](self.split_case(4),gate.context_proof,limit=2048))
         # Existing broader and default routes are not changed.
         self.assertEqual(len(self.gen["adaptive_split_plan"](self.split_case(4),gate.context_proof)),4)
@@ -491,8 +491,8 @@ class TestAdaptiveContext(unittest.TestCase):
         self.assertEqual(len(saved["fragments"]),1);self.assertEqual(saved["fragments"][0]["hash"],item["sha256"])
         self.assertEqual((self.src/item["path"]).read_bytes(),raw)
 
-    def test_strict_2048_no_partial_parent_on_over_cap_or_mid_failure(self):
-        for mode in ("overcap","middle"):
+    def test_strict_2048_no_partial_parent_on_conflicting_evidence_or_mid_failure(self):
+        for mode in ("conflict","middle"):
             gate=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0))
             gate.adaptive_context=True;gate.context_limit=2048
             gate.context_proof=SimpleNamespace(current=lambda:True)
@@ -506,7 +506,7 @@ class TestAdaptiveContext(unittest.TestCase):
                 seen.append(piece)
                 if mode=="middle" and piece==plan[1][0]:return []
                 row={"summary":"合成測試內容。","evidence":piece.strip()[:8]}
-                return [row]*3 if mode=="overcap" else [row]
+                return [row,dict(row,summary="不同且衝突的陳述。")] if mode=="conflict" else [row]
             def compute(chunk,trace):
                 if chunk==first:return [{"summary":"第一段已核對。","evidence":"原始來源保持不變。"}]
                 self.assertEqual(chunk,parent)
@@ -729,7 +729,7 @@ class TestAdaptiveContext(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(),before)
             self.assertEqual(next(folder.glob("*.pending")).read_bytes(),b"{}")
 
-    def test_strict_child_pending_recovery_drift_and_parent_cap_no_replay(self):
+    def test_strict_child_pending_recovery_drift_and_parent_dedup_no_replay(self):
         import os
         chunk="甲"*945+"\n"+"乙"*945
         item=dict(self.note,sha256=hashlib.sha256(chunk.encode()).hexdigest())
@@ -759,12 +759,66 @@ class TestAdaptiveContext(unittest.TestCase):
             files=list(folder.glob("*.json"));self.assertEqual(len(files),1);before=files[0].read_bytes()
             with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0},current=lambda:False)
             self.assertEqual(files[0].read_bytes(),before);self.assertEqual(len(seen),2)
-            # The third validated child exceeds existing total six facts;
-            # retain its evidence but never publish the parent or infer again.
-            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
-            self.assertEqual(len(seen),3)
-            self.assertEqual(len(json.loads(files[0].read_bytes())["prefix"]),3)
-            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
-            self.assertEqual(len(seen),3)
+            # Identical claim/evidence duplicates from validated children are
+            # coalesced, not an arbitrary total-six rejection. Each incomplete
+            # strict invocation still saves one exact child before pausing.
+            for n in (3,4,5):
+                with self.assertRaises(self.gen["LocalSessionPaused"]):invoke(gate(),{"calls":0})
+                self.assertEqual(len(seen),n)
+                self.assertEqual(len(json.loads(files[0].read_bytes())["prefix"]),n)
+            result=invoke(gate(),{"calls":0});self.assertEqual(len(seen),6)
+            self.assertEqual(len(result),len({piece.strip()[:8] for piece,_ in plan}))
+            self.assertEqual(invoke(gate(),{"calls":0}),result);self.assertEqual(len(seen),6)
             self.assertFalse((directory/(self.slug+".json")).exists())
             self.assertEqual(self.pub["canonical_ready"]({self.slug:item}),{})
+
+    def test_adaptive_split_resume_preserves_distinct_verified_facts_beyond_six(self):
+        chunk=self.split_case(4);item=dict(self.note,sha256=hashlib.sha256(chunk.encode()).hexdigest())
+        directory=self.state/"adaptive-resume";directory.mkdir(mode=0o700)
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof);self.assertEqual(len(plan),4)
+        seen=[];start=[];interrupt=True
+        def new_gate():
+            x=self.gen["LocalSessionGuard"](seconds=120,probe=lambda:(1,0));x.adaptive_context=True;x.context_proof=self.gate.context_proof
+            return x
+        def fake(piece,mode):
+            nonlocal interrupt
+            i=len(seen)
+            if interrupt and i==2:raise self.gen["LocalSessionPaused"]("synthetic_interrupt")
+            seen.append(piece)
+            return [{"summary":f"合成測試事實{i}:{n}。","evidence":piece.strip()[:5+i*3+n]} for n in range(3)]
+        def invoke(trace,current=lambda:True):
+            return self.gen["checkpointed_split_progress"](directory,self.slug,item,0,chunk,plan,trace,new_gate(),current=current,start_model=lambda:start.append(True),strict=False)
+        with patch.dict(self.globals,{"infer":fake}):
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke({"calls":0})
+            path=next((directory/"adaptive-source-children").glob("*.json"));before=path.read_bytes()
+            self.assertEqual(len(json.loads(before)["prefix"]),2);self.assertEqual(seen,[p for p,_ in plan[:2]])
+            with self.assertRaises(self.gen["LocalSessionPaused"]):invoke({"calls":0},current=lambda:False)
+            self.assertEqual(path.read_bytes(),before)
+            interrupt=False;trace={"calls":0};result=invoke(trace)
+            self.assertEqual(len(result),12);self.assertEqual(trace["calls"],2);self.assertEqual(trace["split_children_reused"],2)
+            self.assertEqual(seen,[p for p,_ in plan]);self.assertTrue(self.gen["verified_fragment_items"](result,chunk))
+            trace={"calls":0};start_before=len(start);self.assertEqual(invoke(trace),result);self.assertEqual(trace["calls"],0);self.assertEqual(len(start),start_before)
+        assemble=self.gen["assemble_verified_split_facts"]
+        children=[result[i*3:i*3+3] for i in range(4)]
+        self.assertEqual(assemble(children,plan,chunk),result)
+        wrong=json.loads(json.dumps(children));wrong[0][0]["evidence"]="不存在的原文證據"
+        self.assertIsNone(assemble(wrong,plan,chunk))
+        self.assertIsNone(assemble(children[:-1],plan,chunk))
+        self.assertIsNone(assemble(children,plan,chunk+"其他原文"))
+        conflict=json.loads(json.dumps(children));conflict[0].append(dict(conflict[0][0],summary="相同證據卻有矛盾陳述。"))
+        self.assertIsNone(assemble(conflict,plan,chunk))
+        duplicates=json.loads(json.dumps(children));duplicates[0].append(duplicates[0][0])
+        self.assertEqual(assemble(duplicates,plan,chunk),result)
+
+    def test_existing_adaptive_assembly_retains_twelve_distinct_verified_claims(self):
+        chunk=self.split_case(4)
+        plan=self.gen["adaptive_split_plan"](chunk,self.gate.context_proof)
+        self.assertEqual(len(plan),4)
+        seen=[]
+        def fake(piece,mode):
+            i=len(seen);seen.append(piece)
+            return [{"summary":f"合成的不同事實{i}:{n}。","evidence":piece.strip()[:5+i*3+n]} for n in range(3)]
+        with patch.dict(self.globals,{"infer":fake}):
+            rows=self.gen["summarize_adaptive_split"](chunk,plan,{"calls":0},self.gate,current=lambda:True)
+        self.assertEqual(len(rows),12);self.assertEqual(seen,[piece for piece,_ in plan])
+        self.assertTrue(self.gen["verified_fragment_items"](rows,chunk))
